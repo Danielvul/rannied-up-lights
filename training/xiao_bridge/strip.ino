@@ -50,6 +50,10 @@ void stripHit() {
 }
 
 void updateStrip() {
+  if (trainingMode) {  // training.ino draws its own progress bar
+    trainingStep();
+    return;
+  }
   unsigned long now = millis();
   if (now - lastUpdate < (currentState == STATE_ATTRACT ? ATTRACT_UPDATE : WIN_UPDATE)) return;
   lastUpdate = now;

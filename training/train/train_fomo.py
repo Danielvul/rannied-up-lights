@@ -33,10 +33,12 @@ DATASET_DIR = HERE.parent / "dataset"  # as in capture.py (not imported: it need
 VELA = HERE.parent / ".venv-train" / "bin" / "vela"
 STRIDE = 8  # MobileNetV2 cut after block 6: one output cell per 8x8 input pixels
 OBJECT_WEIGHT = 100.0  # an object cell is rare next to ~400 background cells: weigh it up (as Edge Impulse does)
+BATCH = 16  # frames per training step
 
 
 def load(clips, size):
-    """Images resized to size x size (0..1) and their centre maps: 1 where a box centre falls."""
+    """Images resized to size x size (uint8, 0..255: a quarter of the memory of floats, so thousands of frames fit
+    a small VM) and their centre maps: 1 where a box centre falls."""
     grid = size // STRIDE
     xs, ys, info = [], [], []
     for c in clips:
@@ -56,7 +58,7 @@ def load(clips, size):
                 y[min(grid - 1, int(cy * grid)), min(grid - 1, int(cx * grid))] = 1
                 centres.append((cx * w, cy * h))
             rgb = cv2.cvtColor(cv2.resize(img, (size, size), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
-            xs.append(rgb.astype(np.float32) / 255.0)
+            xs.append(rgb)
             ys.append(y)
             info.append({"clip": c["id"], "file": f["file"], "centres": centres, "frame": (w, h)})
     return np.stack(xs), np.stack(ys), info
@@ -75,9 +77,15 @@ def build(size, tf):
     return tf.keras.Model(inp, out)
 
 
+def as_float(x):
+    """uint8 frames -> the 0..1 floats the model takes."""
+    return x.astype(np.float32) / 255.0
+
+
 def augment(x, y, rng):
-    """Flips (applied to the centre map too) and light/colour jitter, new each epoch."""
-    x, y = x.copy(), y.copy()
+    """One batch: flips (applied to the centre map too) and light/colour jitter, new each epoch. Takes uint8
+    frames, returns 0..1 floats."""
+    x, y = as_float(x), y.copy()
     for i in range(len(x)):
         if rng.random() < 0.5:
             x[i], y[i] = x[i][:, ::-1], y[i][:, ::-1]
@@ -160,11 +168,18 @@ def main():
 
     model.compile(optimizer=tf.keras.optimizers.Adam(1e-3), loss=loss)
     rng = np.random.default_rng(0)
+    xte_f = as_float(xte)
     best, best_loss, patience = None, float("inf"), 0
     for epoch in range(args.epochs):
-        xa, ya = augment(xtr, ytr, rng)
-        hist = model.fit(xa, ya, batch_size=16, epochs=1, verbose=0, shuffle=True)
-        val = float(model.evaluate(xte, yte, verbose=0))
+        # batch by batch: a whole augmented copy of the training set (as floats) doesn't fit a 4 GB VM
+        order = rng.permutation(len(xtr))
+        losses = []
+        for start in range(0, len(order), BATCH):
+            idx = np.sort(order[start:start + BATCH])
+            xb, yb = augment(xtr[idx], ytr[idx], rng)
+            losses.append(float(np.mean(model.train_on_batch(xb, yb))))
+        train_loss = float(np.mean(losses))
+        val = float(model.evaluate(xte_f, yte, batch_size=32, verbose=0))
         if epoch + 1 < args.min_passes:
             pass  # too early to judge: the test score jumps around
         elif val < best_loss - 1e-4:
@@ -172,13 +187,13 @@ def main():
         else:
             patience += 1
         if epoch % 5 == 0 or (patience == 0 and best is not None):
-            print(f"pass {epoch + 1}: train loss {hist.history['loss'][-1]:.3f}, test loss {val:.3f}" + ("  (best)" if patience == 0 else ""))
+            print(f"pass {epoch + 1}: train loss {train_loss:.3f}, test loss {val:.3f}" + ("  (best)" if patience == 0 else ""))
         if patience >= 20:
             print(f"Stopped: no improvement for 20 passes.")
             break
     model.set_weights(best)
 
-    s = score(model.predict(xte, verbose=0), info_te, args.threshold, args.imgsz)
+    s = score(model.predict(xte_f, batch_size=32, verbose=0), info_te, args.threshold, args.imgsz)
     print(f"\nOn the held-back recordings: found the {target} in {s['found']} of {s['found'] + s['missed']} frames that "
           f"have one (centre within 1.5 cells, average {s['centre_error_px']} px off), false alarms in "
           f"{s['false_alarm']} of {s['false_alarm'] + s['correctly_empty']} empty frames.")
@@ -191,7 +206,7 @@ def main():
     print("\nExporting to 8-bit TFLite (calibrating on the training frames)...")
     conv = tf.lite.TFLiteConverter.from_keras_model(model)
     conv.optimizations = [tf.lite.Optimize.DEFAULT]
-    conv.representative_dataset = lambda: ([x[None]] for x in xtr[:200])
+    conv.representative_dataset = lambda: ([as_float(x[None])] for x in xtr[:200])
     conv.target_spec.supported_ops = [tf.lite.OpsSet.TFLITE_BUILTINS_INT8]
     conv.inference_input_type = tf.int8
     conv.inference_output_type = tf.int8

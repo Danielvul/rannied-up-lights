@@ -15,6 +15,7 @@ cd ~/Documents/Code/OpenCorn/rannied-up-lights/training
 | Train a dot model at the default size, flash it to the V2 | Works |
 | Rebuild the V2 firmware | Works, as long as `v2_firmware/work/` stays in place |
 | AI labelling (SayGM) | **Needs internet.** Clips still save; label them later (see Recording) |
+| Training mode (clips up to the VM, new models down) | **Needs internet.** Without it the camera just plays |
 | Installing anything new (Python packages, Arduino libraries) | **Needs internet** |
 | `git push`, opening a PR | **Needs internet.** `git commit` works |
 
@@ -57,11 +58,13 @@ If `boardcam.local` isn't found, use the IP address, last seen as `192.168.1.105
 
 ### Over WiFi, with no router
 
-If the ESP can't find the WiFi named in `xiao_bridge/secrets.h` within 15 seconds, it starts its own network called **BoardCam**. The password is `AP_PASSWORD` in that file. Join BoardCam from the Mac, then:
+At startup the ESP scans, then tries the networks saved from its setup page (newest first, up to 3), then the one in `xiao_bridge/secrets.h`. One that isn't in range is skipped; each try gives up after 15 seconds. If none joins, it starts its own network called **BoardCam**. The password is `AP_PASSWORD` in that file. Join BoardCam from the Mac, then:
 
 ```bash
 .venv/bin/python viewer.py --port socket://192.168.4.1:3333 --model-name OpenGlass --target "glass of water"
 ```
+
+To move the camera to another WiFi without reflashing: join BoardCam from a phone, open <http://192.168.4.1>, pick the network, type its password and press "Save and restart". A wrong password just brings BoardCam back. The page only exists while BoardCam is up. More: `esp_modules/wifi_setup/README.md`.
 
 ### If the viewer says "No route to host"
 
@@ -114,18 +117,22 @@ Read the ESP's own log, with its USB-C in the Mac. This restarts the ESP:
 
 ## Change and flash the ESP
 
-The code is `xiao_bridge/xiao_bridge.ino`. WiFi settings are in `xiao_bridge/secrets.h`, which git ignores.
+The code is `xiao_bridge/xiao_bridge.ino`. WiFi settings are in `xiao_bridge/secrets.h`, and the camera's VM settings (`DEVICE_NAME`, `DEVICE_KEY`, `VM_HOST`) in `xiao_bridge/device_secrets.h`, made by `cloud/setup/new_device_key.sh`. Git ignores both. Templates showing what goes in them: `xiao_bridge/secrets.example.h` (copy to `secrets.h` and fill in) and `xiao_bridge/device_secrets.example.h` (don't copy it: run the script, which makes a fresh key). Without `device_secrets.h` it still builds, and the camera always plays.
+
+The VM, flasher and WiFi-setup code in `xiao_bridge/` (`vm_client.ino`, `vm_clip.ino`, `vm_client.h`, `vm_ca.h`, `v2_flasher.ino`, `v2_flasher.h`, `wifi_setup.ino`) are copies from `esp_modules/`. Change them there, copy them over, and check with `cmp esp_modules/vm_client/vm_client.ino xiao_bridge/vm_client.ino` (no output = same).
 
 1. Edit the code.
-2. Check it compiles:
+2. Check it compiles (default partitions; it uses about 97% of the 1.25 MB app space):
    ```bash
-   arduino-cli compile -b esp32:esp32:XIAO_ESP32C3 xiao_bridge
+   arduino-cli compile -b esp32:esp32:XIAO_ESP32C3 --warnings all xiao_bridge
    ```
+   The last lines should say `Sketch uses 1273xxx bytes (97%)`. The only warnings are old ones in `sound.ino` and `xiao_bridge.ino` (`volatile`, `%u`).
 3. Unplug the power bank and plug the ESP's USB-C into the Mac.
 4. Flash it, using the port from `ls /dev/cu.usbmodem*`:
    ```bash
    arduino-cli compile --upload -b esp32:esp32:XIAO_ESP32C3 -p /dev/cu.usbmodem1101 xiao_bridge
    ```
+   If a later change says `Sketch too big`, add `--board-options PartitionScheme=no_ota` to both commands (2 MB for the app; the camera doesn't use OTA). Saved WiFi networks survive the switch. Once switched, always pass it.
 5. Check it started:
    ```bash
    .venv/bin/python tools/esp_log.py
@@ -138,6 +145,81 @@ The code is `xiao_bridge/strip.ino`, ported from `leds.ino`. It plays the red co
 ### Speaker
 
 The code is `xiao_bridge/sound.ino`, ported from `leds.ino`. A small synth plays slot machine bells and coins through the ESP's I2S hardware, in its own task. Each win scene plays its part of the jackpot once, and the ESP beeps once when it finishes starting up. The sounds are the `JACKPOT_` lists at the top of that file: each line is `{note, milliseconds until the next step}`, `COIN` is a clink, and every list ends with `{0, 0}`. Raise `VOLUME` for more loudness, or `BELL_RING` for longer ringing. The speaker is a Jaycar XC3744: S goes to D1, plus power and ground. Turn its trimpot to set the volume. It's rated for 5 V. If the ESP restarts when a win starts on 3.3 V, move its power to 5 V.
+
+### Training mode
+
+The code is `xiao_bridge/training.ino`, with `vm_client.ino` (the calls to the VM, in the background) and `v2_flasher.ino` (writes a new model into the V2). The cloud side is `cloud/CONTRACT.md`. At startup the ESP asks the VM `GET /mode`, once. Training only if the VM clearly says train: no internet, no `device_secrets.h`, a revoked key, no answer within 8 seconds or any error means play. Play mode is unchanged.
+
+Turn training on in the portal (`cloud/setup/portal.sh`), then restart the ESP (power off and on). When the VM's training time runs out, or it says training is off, the camera stops taking clips, lets a model that's still training finish and install, then restarts by itself and plays.
+
+- Blue bar: one section per clip in the round (the VM says how many: `round_new`, then `round_improve`). The next section pulses.
+- Rising two notes (a question) and a glimmer along the whole strip: a clip is being captured and sent to Hippius S3. White means motion only; gold means the board's model saw a bag in it. A throw that makes no sound wasn't caught.
+- Falling notes back home (the answer) and a short flash: the VM has the clip. A full bar plays coins; the VM then trains a model (a violet wave behind the bar) while the next round collects.
+- Green sparkle and fanfare: the new model is better. Red glow and dun dun dun: it's worse.
+- A better model then downloads in the background, and the strip fills violet for about a minute while it's written into the V2. Falling notes: it's in. Dun dun dun: it didn't go in, or didn't load and the old one was put back. The ESP tells the VM (`POST /installed`) when it worked, and when the model itself was at fault (the VM then drops it). A failure on the camera's side (I2C, no rollback copy) is only logged, unless `REPORT_CAMERA_FAULTS` is 1.
+- The ring stays white (it lights the photos), or red when the V2 isn't answering, and then training pauses. If the V2 stays silent for 15 seconds the ESP restarts it.
+
+Settings at the top of `training.ino`: `INSTALL_MODELS` (1 = flash better models into the V2, 0 = just show the result), `STATUS_EVERY_MS`, `MOTION_PERMILLE`, `CLIP_AFTER_MS`. In `vm_client.h`: `VM_SEND_CLIP_SIZE` (set 0 if every upload fails with HTTP 403).
+
+What the ESP log (`tools/esp_log.py`, or any serial monitor at 115200) should show after a start, in training mode:
+
+```
+WiFi scan: 7 networks nearby
+Joining <your WiFi>....
+Connected. IP 192.168.1.105
+[vm] heap before /mode: free ..., biggest block ..., lowest ever ...
+[vm] mode: train (from the VM, 2100 ms)
+[vm] heap after /mode: ...
+Mode from the VM: training, goal improve, 3 of 25 clips, 10500 s left
+[vm] heap clip buffer allocated: ...
+Training mode: 3 of 25 clips in this round
+Wiring check: ... looks right (V2 TXD on the RX pin)
+Link: serial to the V2 at 921600 baud
+[vm] heap after startLink: ...
+Bridge ready on port 3333 ...
+V2 found: ring white
+Training: VM status: 3 of 25 clips, no model training, last result v4, nothing to install
+Training mode: V2 running the model, with photos
+```
+
+and for each throw:
+
+```
+Training: motion, capturing a clip
+Training: uploading 15 photos, 43500 bytes
+[vm] upload 43500 bytes, 15 photos: ok (HTTP 200, 2000 ms)
+Training: clip 4 of 25 is up
+```
+
+In play mode the start says `[vm] mode: play (from the VM, ...)` (or `(failed, so play, ...)` with no VM) and then `Game mode: V2 running the model`, as before. Write down the `[vm] heap` lines from the first start: they replace the estimates in `esp_modules/vm_client/README.md`. In training mode an upload needs about 60,000 free (a TLS session, the job's stack and the answer), with a `biggest block` of at least about 20,000. Less than that after `startLink` and uploads will fail for lack of memory.
+
+| Log line | Meaning |
+|---|---|
+| `[vm] no device key (device_secrets.h), so play` | `device_secrets.h` is missing or its key isn't 64 hex characters |
+| `[vm] TLS to ... failed: ...` | No internet, wrong `VM_HOST`, or the VM's certificate isn't from the OpenCorn CA |
+| `[vm] GET /mode: HTTP 401 ...` | The VM doesn't know this key: `cloud/setup/new_device_key.sh` |
+| `Training: upload failed (-4, HTTP 403)` | S3 refused the upload: try `VM_SEND_CLIP_SIZE 0` |
+| `Training: upload failed (-8, ...)` | Out of memory: send the `[vm] heap` lines |
+| `Training: upload failed (-3, ...)` | Timed out (the VM gets 15 s a call, S3 30 s): slow internet or Hippius. The clip is dropped, the bar doesn't move |
+| `[vm] /done for ... got no answer, asking once more` | Normal now and then: the VM counts that clip once |
+| `V2 receive buffer cut to ... bytes` | Memory was split up after `/mode`; the camera still works, with less slack for WiFi hiccups |
+| `[v2f] no rollback copy (...): not flashing` | The flasher can't read the V2's flash: nothing was written. Run `readback_test` (below) |
+| `Training: flashing ... took 55 s: ok (...)` | The new model is in and running |
+| `A model write into the V2 was cut off: putting the old model back` | The power went during a flash. The ESP writes the copy of the old model back before anything else; `Old model back: ok, it runs` means done. If it says `I2C error`, it tries again at the next start; no new model is flashed until it has worked |
+| `Training: over for 30 minutes, restarting to play` | Training time ran out but the VM still said a model was training: the ESP gave up waiting |
+
+#### First time on the board, in this order
+
+The ESP and the V2 are both needed, plus WiFi with internet for steps 3-6. Each sketch is flashed the same way as the bridge (`arduino-cli compile --upload -b esp32:esp32:XIAO_ESP32C3 -p /dev/cu.usbmodem1101 <folder>`), then watched with `tools/esp_log.py`.
+
+1. `esp_modules/vm_client/vm_client_test` (offline, nothing leaves the board). Ends with `PASSED: 0 failure(s)`.
+2. `esp_modules/v2_flasher/readback_test` (only reads). Shows `ACK`, a hex dump starting `20 00 00 00 54 46 4c 33` (`TFL3`), `same bytes: yes`. If it doesn't, set `INSTALL_MODELS 0` in `training.ino` before step 5: the bridge would refuse to flash anyway, but it saves a download.
+3. Optional, rewrites the same bytes: `esp_modules/v2_flasher/write_test` with `#define I_UNDERSTAND_THIS_WRITES` uncommented. Expect `Result: ok`, `read-back verified 1`, `INVOKE code 0`. Comment the define out again afterwards.
+   Optional power-cut check, with the same harmless rewrite: start `write_test` again and pull the ESP's power while it prints `write` progress. Flash the bridge, start it: the log should say `A model write into the V2 was cut off: putting the old model back`, then `Old model back: ok, it runs`.
+4. The bridge, with training off in the portal: the log shows `[vm] mode: play (from the VM, ...)`. Throw a bag: the win plays as before. This proves the TLS to the VM, the device key and play mode.
+5. Turn training on in the portal, restart the ESP: the training start above. Throw once: `clip N of M is up`, and the portal shows the clip. Note the heap lines.
+6. Fill the bar (or lower `round_improve` in the portal). Coins, then the violet wave. About 15 minutes later: the fanfare (or dun dun dun). If it was better, `downloading model ...`, `downloaded and checked`, the violet fill, then `flashing ... ok`, and `telling the VM about model ...: done`. The portal shows the install.
+7. Turn training off in the portal. The next throw gets `the VM says training is off`, and the ESP restarts into play (or it does so by itself when the time runs out).
 
 ### LED ring settings
 
@@ -257,9 +339,54 @@ The branch is `training-camera-pipeline`, and the PR is <https://github.com/Dani
 | D0 | LED ring data. Also joins the V2's PA0, so it can't be used with the SPI link |
 | D2 | Main LED strip data (120 LEDs) |
 | D1 | Speaker signal (XC3744 S). Also joins the V2's PB11, so it can't be used with the SPI link |
-| D4, D5 | Free, but shared with the V2's I2C bus |
+| D4, D5 | I2C to the V2 (SDA, SCL): only used to write a new model into its flash (`v2_flasher.ino`, address 0x28) |
 
 The ESP's signal pins are **3.3 V**. A 5 V Arduino needs a level shifter (Jaycar XC4486), plus a shared ground.
+
+## Cloud (Hippius VM)
+
+First-time setup of Hippius, the VM and the DNS: `cloud/setup/SETUP.md`. Rebuilding or deleting the VM:
+`cloud/setup/TEARDOWN.md`. Open the portal: `cloud/setup/portal.sh` (needs internet). Security check:
+`cloud/setup/vm_check.sh` (logins, failed attempts, bans, updates, audited changes). The VM is
+<VM_IP>; it installs security updates by itself.
+
+Update the code on the VM after a change (run the tests first: `.venv/bin/python -m pytest -q` in `cloud/api` and
+in `cloud/pipeline`):
+
+```bash
+cloud/setup/deploy.sh
+```
+
+It copies `training/`, installs packages and restarts the services; secrets, certificates and hardening stay as
+they are. While a model is training, restart only the API and portal so the training keeps going:
+`ONLY="api portal" cloud/setup/deploy.sh`.
+
+The portal's **Live** tab shows the whole loop as it runs: the camera's last call, the round's bar, the labeller
+(clip, frame, queue), the trainer (stage, pass N of M, loss, last lines), the test result against the current
+model, what each camera has installed, and an activity feed. **Settings** holds the goal, round sizes and models.
+
+Test the loop without the board (a pretend camera on the Mac, against the real VM):
+
+```bash
+cloud/setup/sim_camera.py add
+```
+
+Add the printed hash in the portal (Cameras), turn training on, then:
+
+```bash
+cloud/setup/sim_camera.py upload dataset/opencorn-night-cycle-01/<recording> ...
+```
+
+```bash
+cloud/setup/sim_camera.py follow
+```
+
+`follow` polls like the camera and downloads, checks and reports any model it's offered (it doesn't flash).
+Its clips count in the real rounds.
+
+If a model's test result looks wrong (for example "bags 0 vs 0"), test it again on the VM and fix its record:
+`cloud/pipeline/tools/retest.py v6` prints the new result; `--apply` saves it and, if that model is current but
+not better, rolls back to the one it was compared with (see the tool's top comment for the exact command).
 
 ## Faults
 

@@ -1,0 +1,28 @@
+[Unit]
+Description=OpenCorn device API (HTTPS on 443)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# the camera's API is the last thing to go if memory runs out
+OOMScoreAdjust=-500
+User=opencorn
+Group=opencorn
+EnvironmentFile=/etc/opencorn/opencorn.env
+EnvironmentFile=/etc/opencorn/secrets.env
+# the API needs only the S3 keys
+UnsetEnvironment=SAYGM_API_KEY HUB_TOKEN
+WorkingDirectory=/opt/opencorn/training/cloud/api
+ExecStart=/opt/opencorn/venv/bin/python -m opencorn_api.serve api
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/opencorn
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
