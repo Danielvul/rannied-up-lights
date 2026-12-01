@@ -1,0 +1,5 @@
+-r requirements.txt
+pytest
+moto[s3]>=5.0.25
+httpx
+cryptography>=42

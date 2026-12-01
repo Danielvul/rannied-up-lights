@@ -1,0 +1,24 @@
+[Unit]
+Description=OpenCorn portal (127.0.0.1:8080 only, reach it over SSH)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=opencorn
+Group=opencorn
+EnvironmentFile=/etc/opencorn/opencorn.env
+EnvironmentFile=/etc/opencorn/secrets.env
+UnsetEnvironment=SAYGM_API_KEY HUB_TOKEN
+WorkingDirectory=/opt/opencorn/training/cloud/api
+ExecStart=/opt/opencorn/venv/bin/python -m opencorn_api.serve portal
+CapabilityBoundingSet=
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/opencorn
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

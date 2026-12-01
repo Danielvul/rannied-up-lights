@@ -14,9 +14,13 @@
     Serial: V2 TX -> D7, D6 -> V2 RX, 921600 baud. Works with Seeed's stock firmware
       but tops out near 21 photos a second.
 
-  WiFi: put your network in secrets.h (copy secrets.example.h). If WIFI_SSID is
-  empty or the network can't be reached within 15 s, the XIAO starts its own
-  network called "BoardCam" instead (password AP_PASSWORD), at 192.168.4.1.
+  WiFi (wifi_setup.ino): networks saved from the setup page are tried first, then the one in
+  secrets.h (copy secrets.example.h). If none is in range the XIAO starts its own network
+  called "BoardCam" (password AP_PASSWORD) at 192.168.4.1; join it and open http://192.168.4.1
+  to add one.
+
+  Mode: at startup the XIAO asks the OpenCorn VM (vm_client.ino, device_secrets.h) whether to
+  play or collect training clips (training.ino). Anything but a clear "train" means play.
 */
 
 #include <Adafruit_NeoPixel.h>
@@ -27,6 +31,11 @@
 #include <lwip/sockets.h>
 
 #include "secrets.h"
+#if __has_include("device_secrets.h")
+#include "device_secrets.h"  // DEVICE_NAME, DEVICE_KEY, VM_HOST from cloud/setup/new_device_key.sh (gitignored)
+#endif
+#include "vm_client.h"       // before any function: Arduino's generated prototypes use its types
+#include "v2_flasher.h"
 
 struct SongStep;  // sound.ino: Arduino writes function prototypes above the struct
 
@@ -40,9 +49,12 @@ struct SongStep;  // sound.ino: Arduino writes function prototypes above the str
 #define RING_BRIGHTNESS 76  // of 255, about 30%: full white pulls about 1.4 A
 #define V2_ASK_MS 1500      // nothing from the V2 for this long: ask if it's there
 #define V2_LOST_MS 5000     // still nothing: the ring turns red
+#define V2_RESET_MS 15000   // still nothing: restart the V2 (it says hello when it boots, which also tests its TX wire)
 #define HIT_SCORE 70        // the V2 only reports dots at least this sure, out of 100
 #define HIT_FRAMES 1        // frames in a row with a dot before it counts as a hit
 #define HIT_COOLDOWN_MS 3000  // one hit per bag: ignore dots for this long after a hit
+#define V2_RX_PLAY 98304      // V2 serial receive buffer in play mode: ~1.2 s of camera data, rides out WiFi spikes
+#define V2_RX_TRAINING 16384  // in training mode: the clip buffer and a TLS session need the room (vm_client README)
 
 Adafruit_NeoPixel ring(RING_LEDS, RING_PIN, NEO_GRB + NEO_KHZ800);
 WiFiServer server(TCP_PORT);
@@ -53,6 +65,9 @@ uint32_t lastProgress = 0;  // last time the laptop took data (or there was noth
 uint8_t down[1024];    // laptop -> camera
 uint32_t bytesFromV2 = 0, bytesToV2 = 0;  // shown on USB every 5 s, for wiring checks
 volatile uint32_t linkErrors = 0;          // serial: bytes lost because WiFi fell behind the camera
+bool trainingMode = false;  // asked once at startup: training.ino
+uint32_t lastFromV2 = 0;    // last real reply from the V2 (watchV2; the model flasher sets it too)
+uint32_t linkStartedAt = 0; // when startLink() ran: watchV2 counts the V2's silence from here until it first answers
 
 #if LINK_SPI || SPI_PROBE
 // The V2's SPI transport (SSCMA-Micro el_sspi_we2.cpp): every command is a 256-byte packet
@@ -214,6 +229,7 @@ size_t linkRead(uint8_t *buf, size_t max) { return spiRead(buf, max); }
 void linkWrite(const uint8_t *data, size_t n) { spiWrite(data, n); }
 void linkReset() { spiReset(); }
 void startLink() { probeSpi(); }
+Stream *v2Serial() { return nullptr; }  // no serial link: the model flasher can't check the V2
 
 #else
 #define V2_BAUD 921600   // the V2 firmware's UART speed
@@ -246,8 +262,9 @@ void linkWrite(const uint8_t *data, size_t n) { V2.write(data, n); }
 // Drop what's already buffered (stale), in bulk. Never "read until empty": while the camera
 // streams, data arrives about as fast as single-byte reads remove it and that loop never ends.
 void linkReset() {
+  static uint8_t scratch[512];  // not up[]: that may still hold bytes for the laptop
   for (size_t stale = V2.available(); stale > 0;) {
-    size_t k = V2.readBytes(up, min(stale, sizeof(up)));
+    size_t k = V2.readBytes(scratch, min(stale, sizeof(scratch)));
     if (!k) break;
     stale -= k;
   }
@@ -258,35 +275,29 @@ void startLink() {
   probeSpi();
 #endif
   probeWiring();
-  V2.setRxBufferSize(98304);  // ~1.2 s of camera data: rides out WiFi delay spikes, then catches up
+  // The buffer is one block of memory. The /mode call's TLS session can leave the heap split up: take a smaller
+  // buffer rather than none (a failed one leaves the link dead).
+  size_t rx = trainingMode ? V2_RX_TRAINING : V2_RX_PLAY;
+  while (rx > V2_RX_TRAINING && ESP.getMaxAllocHeap() < rx + 8192) rx = max(rx / 2, (size_t)V2_RX_TRAINING);
+  if (rx != (trainingMode ? V2_RX_TRAINING : V2_RX_PLAY)) Serial.printf("V2 receive buffer cut to %u bytes: memory is split up\n", (unsigned)rx);
+  V2.setRxBufferSize(rx);
   V2.begin(V2_BAUD, SERIAL_8N1, RX_PIN, TX_PIN);
   V2.onReceiveError(onUartError);
   Serial.println("Link: serial to the V2 at 921600 baud");
 }
+
+Stream *v2Serial() { return &V2; }  // the model flasher checks the V2 boots and runs the new model over it
 #endif
 
-void startWifi() {
-  WiFi.setHostname(HOSTNAME);
-  if (strlen(WIFI_SSID) > 0) {
-    WiFi.mode(WIFI_STA);
-    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-    WiFi.setSleep(false);  // power saving adds big latency spikes
-    Serial.printf("Joining %s", WIFI_SSID);
-    for (int i = 0; i < 30 && WiFi.status() != WL_CONNECTED; i++) {
-      delay(500);
-      Serial.print(".");
-    }
-    Serial.println();
-    if (WiFi.status() == WL_CONNECTED) {
-      Serial.printf("Connected. IP %s\n", WiFi.localIP().toString().c_str());
-      return;
-    }
-    Serial.println("Couldn't join, starting own network instead.");
-  }
-  WiFi.mode(WIFI_AP);
-  WiFi.softAP("BoardCam", AP_PASSWORD);
-  WiFi.setSleep(false);
-  Serial.printf("Own network \"BoardCam\" up. IP %s\n", WiFi.softAPIP().toString().c_str());
+// A model write that was cut off (the power went mid-flash) leaves the V2 with half a model. Put the old one back
+// before anything else talks to the V2. Without the marker in NVS this is one quick read and nothing else.
+void recoverV2Model() {
+  if (!v2fPendingLen()) return;
+  Serial.println("A model write into the V2 was cut off: putting the old model back");
+  bool confirmed = false;
+  int err = v2fRecover(v2Serial(), nullptr, &confirmed);
+  Serial.printf("Old model back: %s, it %s\n", v2fErrName(err), confirmed ? "runs" : "didn't answer the test run");
+  linkReset();
 }
 
 // Restart the V2 so both boards start clean (D3 is the V2's reset line, as in Seeed's examples).
@@ -319,7 +330,7 @@ void ringStatus() {
 // Streaming keeps the bytes coming; when it's quiet, a harmless question shows if the V2 is still there.
 void watchV2(size_t n) {
   static const char ask[] = "AT+ID?\r\n";
-  static uint32_t lastFromV2 = 0, lastAsk = 0;
+  static uint32_t lastAsk = 0;
   uint32_t now = millis();
   if (n >= 8) lastFromV2 = now;  // real replies are longer: a reset can leave a stray byte on the line
   if (upOff < upLen) return;     // network busy, so nothing new was read: can't tell yet
@@ -328,6 +339,13 @@ void watchV2(size_t n) {
     v2Seen = alive;
     Serial.println(alive ? "V2 found: ring white" : "V2 lost: ring red");
     if (stripIdle()) ringStatus();  // during a win the ring follows the strip
+  }
+  static uint32_t lastReset = 0;
+  uint32_t heard = lastFromV2 ? lastFromV2 : linkStartedAt;  // a slow startup isn't the V2's silence
+  if (now - heard > V2_RESET_MS && now - lastReset > V2_RESET_MS) {
+    lastReset = now;
+    Serial.println("V2 silent: restarting it");
+    resetV2();
   }
   if (now - lastFromV2 > V2_ASK_MS && now - lastAsk > V2_ASK_MS) {
     lastAsk = now;
@@ -352,18 +370,28 @@ void startGame(bool laptop) {
   running = true;
   linkWrite((const uint8_t *)go, sizeof(go) - 1);
   delay(100);
-  size_t len = snprintf(cmd, sizeof(cmd), "AT+INVOKE=-1,0,1\r\n");
+  if (trainingMode) {  // photos need the camera set up first, as viewer.py does
+    static const char sensor[] = "AT+SENSOR=1,1,0\r\n";
+    linkWrite((const uint8_t *)sensor, sizeof(sensor) - 1);
+    delay(2000);  // the camera takes over a second to set up; a command sent sooner freezes the V2
+  }
+  // Training needs the photos too (about 20 a second); play mode only needs the results (45 a second)
+  size_t len = snprintf(cmd, sizeof(cmd), trainingMode ? "AT+INVOKE=-1,0,0\r\n" : "AT+INVOKE=-1,0,1\r\n");
   linkWrite((const uint8_t *)cmd, len);
   delay(1000);  // the V2 only knows TSCORE while the model is running
   len = snprintf(cmd, sizeof(cmd), "AT+TSCORE=%d\r\n", HIT_SCORE);
   linkWrite((const uint8_t *)cmd, len);
-  Serial.println("Game mode: V2 running the model");
+  Serial.println(trainingMode ? "Training mode: V2 running the model, with photos" : "Game mode: V2 running the model");
 }
 
 void frameResult(bool dot) {
   static uint8_t inARow = 0;
   static uint32_t lastHit = 0;
   uint32_t now = millis();
+  if (trainingMode) {
+    trainingDot(dot);
+    return;
+  }
   inARow = dot ? inARow + 1 : 0;
   if (inARow < HIT_FRAMES || (lastHit && now - lastHit < HIT_COOLDOWN_MS)) return;
   lastHit = now;
@@ -372,12 +400,34 @@ void frameResult(bool dot) {
   Serial.println("HIT");
 }
 
-// Each V2 result has "boxes": [] or "boxes": [[x, y, w, h, score, class]]. Base64 photos never contain a quote.
+// Each V2 result has "boxes": [] or "boxes": [[x, y, w, h, score, class]], and in training mode "image": "<base64>".
+// Base64 photos never contain a quote, so a photo's length is the count up to its closing quote.
 void scanHits(const uint8_t *data, size_t n) {
   static const char key[] = "\"boxes\":";
-  static uint8_t matched = 0, brackets = 0;
+  static const char imageKey[] = "\"image\":";
+  static uint8_t matched = 0, brackets = 0, imageMatched = 0;
+  static uint8_t inImage = 0;  // 1: waiting for the opening quote, 2: counting the photo
+  static uint32_t imageLength = 0;
+  static uint32_t imageErrors = 0;  // linkErrors when this photo started: bytes lost inside it fake a size change
   for (size_t i = 0; i < n; i++) {
     char c = data[i];
+    if (inImage) {
+      if (c == '"') {
+        if (inImage == 2 && trainingMode && linkErrors == imageErrors) trainingPhoto(imageLength);
+        inImage = inImage == 1 ? 2 : 0;
+        imageErrors = linkErrors;
+        imageLength = 0;
+      } else if (inImage == 2) {
+        imageLength++;
+      }
+      continue;
+    }
+    imageMatched = c == imageKey[imageMatched] ? imageMatched + 1 : c == imageKey[0];
+    if (imageMatched == sizeof(imageKey) - 1) {
+      inImage = 1;
+      imageMatched = 0;
+      continue;
+    }
     if (matched < sizeof(key) - 1) {
       matched = c == key[matched] ? matched + 1 : c == key[0];
       continue;
@@ -401,11 +451,17 @@ void setup() {
   startStrip();
   startSound();
   startWifi();  // before the link: joining WiFi takes seconds and the camera may still be streaming
+  trainingMode = askVmForMode();  // before the link: the TLS session's memory is freed before its buffer is taken
+  if (trainingMode && !startTraining()) trainingMode = false;
   startLink();
+  linkStartedAt = millis();
+  vmHeap("after startLink");
+  recoverV2Model();  // v2_flasher: only does anything if a model write was cut off by a power cut
   MDNS.begin(HOSTNAME);
   MDNS.addService("boardcam", "tcp", TCP_PORT);
   server.begin();
   server.setNoDelay(true);
+  setupPortalBegin();  // wifi_setup.ino: only does anything on the BoardCam network
   Serial.printf("Bridge ready on port %d (socket://%s.local:%d), free memory %u bytes\n", TCP_PORT, HOSTNAME, TCP_PORT, ESP.getFreeHeap());
   bootBeep();
 }
@@ -438,6 +494,7 @@ void loop() {
     n = linkRead(up, sizeof(up));  // always drain, so the V2 never stalls on a full buffer
     bytesFromV2 += n;
     scanHits(up, n);
+    if (trainingMode) clipFeed(up, n);  // vm_clip.ino keeps the photos around motion as JPEGs
     if (connected) upLen = n;      // no client: discard
   }
   if (connected && upOff < upLen) {
@@ -467,6 +524,8 @@ void loop() {
   watchV2(n);
   startGame(client && client.connected());
   updateStrip();
+  vmLoop();           // closes an idle TLS session
+  setupPortalLoop();  // the WiFi setup page, on BoardCam only
 
   // Station mode: reconnect if the router drops us.
   if (WiFi.getMode() == WIFI_STA && WiFi.status() != WL_CONNECTED) {

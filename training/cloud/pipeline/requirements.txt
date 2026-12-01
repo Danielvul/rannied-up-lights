@@ -1,0 +1,12 @@
+# The pipeline's packages. On the VM, cloud/setup/provision_vm.sh installs these into /opt/opencorn/venv.
+# Training and the fair test run in training/.venv-train instead (setup_train_venv.sh).
+boto3
+numpy
+opencv-python-headless
+openai
+# The decider (Claude Fable) is on SayGM's Messages API, which the openai client can't call
+anthropic>=0.70,<1
+# Hub publishing, HUB_BACKEND=oci (the default): Hippius's own registry client, with a per-project key
+hippius_hub==0.7.2
+# HUB_BACKEND=hf only (needs the account's console token, so not used): the Hub's Hugging Face API
+huggingface_hub>=1.0,<2

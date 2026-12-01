@@ -64,6 +64,17 @@ const SongStep JACKPOT_SPARKLE[] = {
   {0, 0},
 };
 
+// Training mode sounds
+
+// A question and its answer: rising to the fifth and left hanging, then stepping back down home to C
+#define QUESTION {NOTE_C6, 110}, {NOTE_G6, 1}
+#define ANSWER {NOTE_G6, 110}, {NOTE_E6, 110}, {NOTE_C6, 1}
+const SongStep SND_SENDING[] = {QUESTION, {0, 0}};                                        // capturing, sending up
+const SongStep SND_DONE[] = {ANSWER, {0, 0}};                                             // the clip is up
+const SongStep SND_ROUND[] = {ANSWER, {0, 400}, COIN_RUN, {0, 0}};                         // last clip up: bar full, training
+const SongStep SND_GOOD[] = {{NOTE_C6, 70}, {NOTE_E6, 70}, {NOTE_G6, 70}, STAB, {NOTE_E7, 1}, COIN_RUN, COIN_RUN, {0, 0}};
+const SongStep SND_BAD[] = {{NOTE_E5, 350}, {NOTE_D5, 350}, {NOTE_C5, 600}, {0, 0}};      // dun dun dun
+
 struct Voice {
   uint32_t phase, step;
   uint32_t shinePhase, shineStep;  // the second tone that makes it sound like metal
@@ -77,6 +88,7 @@ int16_t wave[1024];
 Voice voices[VOICES];
 uint8_t nextVoice = 0;
 volatile const SongStep* wantedSong = nullptr;  // loop() sets it, the sound task plays it
+volatile uint32_t songRequests = 0;              // counts requests, so the same sound can play twice in a row
 volatile bool beepWanted = false;
 
 uint32_t phaseStep(uint32_t hz) {
@@ -140,9 +152,10 @@ void soundTask(void*) {
   const SongStep* next = nullptr;  // the step to play, null when the part has finished
   uint32_t samplesLeft = 0;
   for (;;) {
-    const SongStep* wanted = (const SongStep*)wantedSong;
-    if (wanted != song) {
-      song = next = wanted;
+    static uint32_t requestsSeen = 0;
+    if (songRequests != requestsSeen) {
+      requestsSeen = songRequests;
+      song = next = (const SongStep*)wantedSong;
       samplesLeft = 0;
     }
     if (beepWanted) {
@@ -197,8 +210,10 @@ void bootBeep() {  // shows the speaker works
 
 void startSong(const SongStep* song) {
   wantedSong = song;
+  songRequests++;
 }
 
 void stopSong() {  // whatever's ringing fades out by itself
   wantedSong = nullptr;
+  songRequests++;
 }

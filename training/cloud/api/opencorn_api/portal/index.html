@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpenCorn</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <h1>OpenCorn</h1>
+  <nav>
+    <a href="#live" data-tab="live">Live</a>
+    <a href="#clips" data-tab="clips">Clips</a>
+    <a href="#models" data-tab="models">Models</a>
+    <a href="#devices" data-tab="devices">Cameras</a>
+    <a href="#settings" data-tab="settings">Settings</a>
+  </nav>
+  <span class="hint" id="conn"></span>
+</header>
+
+<section id="tab-live" class="tab">
+  <div class="grid2 top">
+    <div class="card">
+      <h2>Mode</h2>
+      <div class="big" id="mode">–</div>
+      <div class="hint" id="mode-sub"></div>
+      <div class="row" style="margin-top:12px">
+        <button id="train-on" class="primary">Start training (3 h)</button>
+        <button id="train-off">Stop training</button>
+      </div>
+    </div>
+    <div class="card">
+      <h2>This round</h2>
+      <div class="big" id="bar-text">–</div>
+      <div class="bar big-bar"><i id="bar"></i></div>
+      <div class="hint" id="bar-sub"></div>
+    </div>
+  </div>
+  <div class="flow" id="flow"></div>
+  <div class="grid2">
+    <div class="card" id="train-card">
+      <h2>Training</h2>
+      <div id="train-now" class="hint">–</div>
+      <div class="bar big-bar" id="pass-bar-wrap" hidden><i id="pass-bar"></i></div>
+      <div id="loss" class="loss"></div>
+      <details id="log-wrap" hidden><summary class="hint">Last lines from the trainer</summary><pre id="log" class="log"></pre></details>
+      <h2 style="margin-top:14px">Rounds</h2>
+      <table id="rounds"><thead><tr><th>Round</th><th>Goal</th><th>Clips</th><th>Labelled</th><th>Status</th><th>Result</th></tr></thead><tbody></tbody></table>
+    </div>
+    <div class="card">
+      <h2>Activity <span class="hint" id="feed-sub"></span></h2>
+      <ul class="feed" id="feed"></ul>
+    </div>
+  </div>
+</section>
+<section id="tab-settings" class="tab" hidden>
+  <div class="grid2">
+    <div class="card">
+      <h2>Settings</h2>
+      <form id="settings">
+        <fieldset>
+          <legend>Goal</legend>
+          <label><input type="radio" name="goal" value="new"> New model</label>
+          <label><input type="radio" name="goal" value="improve"> Improve the current one</label>
+        </fieldset>
+        <div class="fields">
+          <label>Round size, new <input type="number" name="round_new" min="1" max="10000"></label>
+          <label>Round size, improve <input type="number" name="round_improve" min="1" max="10000"></label>
+          <label>Labeller 1 <input name="labeller0" list="models-list" spellcheck="false"></label>
+          <label>Labeller 2 <input name="labeller1" list="models-list" spellcheck="false"></label>
+          <label>Decider <input name="decider" list="models-list" spellcheck="false"></label>
+        </div>
+        <fieldset>
+          <legend>Better rule</legend>
+          <div class="fields">
+            <label>Min extra bags found <input type="number" name="min_bags_found_delta" min="-100" max="100"></label>
+            <label>Max extra false alarms <input type="number" name="max_false_alarm_increase" min="0" max="1000"></label>
+            <label>Score threshold (1-100) <input type="number" name="score_threshold" min="1" max="100"></label>
+          </div>
+        </fieldset>
+        <datalist id="models-list">
+          <option value="qwen3.8-27b-tee"><option value="glm-5.3-flash-tee"><option value="deepseek-v4.1-flash-tee">
+          <option value="claude-fable-5-2">
+        </datalist>
+        <div class="row"><button class="primary" type="submit">Save settings</button>
+          <button type="button" id="settings-reset">Undo changes</button></div>
+        <div class="hint">Changes apply to the round being collected now. Training on/off is on the Live tab.</div>
+      </form>
+    </div>
+    <div class="card">
+      <h2>Current model</h2>
+      <div id="current" class="hint">–</div>
+      <h2 style="margin-top:16px">How a training session runs</h2>
+      <ol class="hint steps">
+        <li>Start training on the Live tab. Cameras ask once when they start, so restart the camera after (unplug it).</li>
+        <li>Each throw the camera sees becomes a clip. A full bar is a round: <b>new</b> trains from scratch,
+          then every round after it <b>improves</b> the best model so far.</li>
+        <li>The two labellers vote on every frame; the decider settles the frames they disagree on.</li>
+        <li>A full round trains on the VM, is tested on the fixed test set, and goes to the Hub.
+          Only a better model is sent to the cameras, which flash it themselves.</li>
+      </ol>
+    </div>
+  </div>
+</section>
+<section id="tab-clips" class="tab" hidden>
+  <div class="clips-layout">
+    <div class="card">
+      <h2>Clips <span class="hint" id="clips-total"></span></h2>
+      <div class="row" style="margin-bottom:8px">
+        <select id="clip-device"><option value="">All cameras</option></select>
+        <button id="clips-reload">Reload</button>
+      </div>
+      <div id="clip-grid" class="clip-grid"></div>
+      <div class="row" style="margin-top:10px"><button id="clips-more" hidden>Load more</button></div>
+    </div>
+    <div class="card viewer" id="viewer" hidden>
+      <h2 id="v-title">–</h2>
+      <div class="stage"><canvas id="cv" width="480" height="480"></canvas><div class="badge" id="badge">–</div></div>
+      <div id="strip"></div>
+      <div class="verdict" id="verdict">–</div>
+      <div class="hint" id="detail"></div>
+      <div class="legend">
+        <span><i style="background:var(--good)"></i>label in use</span>
+        <span><i style="background:var(--first)"></i>labeller 1</span>
+        <span><i style="background:var(--glm)"></i>labeller 2</span>
+        <span>← → frames</span>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="tab-models" class="tab" hidden>
+  <div class="card">
+    <h2>Models</h2>
+    <div id="rollback-state" class="hint"></div>
+    <table id="models"><thead><tr><th>Version</th><th>Made</th><th>Round</th><th>Bags found</th><th>False alarms</th>
+      <th>Better</th><th>Hub</th><th>SHA-256</th><th></th></tr></thead><tbody></tbody></table>
+    <div class="hint" style="margin-top:8px">Rollback writes a request to <code>state/rollback.json</code>; the pipeline moves the
+      Hub tag <code>current</code> and <code>state/current_model.json</code>, then cameras are offered that model.</div>
+  </div>
+</section>
+
+<section id="tab-devices" class="tab" hidden>
+  <div class="grid2">
+    <div class="card">
+      <h2>Cameras</h2>
+      <table id="devices"><thead><tr><th>Name</th><th>Last call</th><th>Added</th><th>Key hash</th><th>Model</th><th>Last install</th><th></th></tr></thead><tbody></tbody></table>
+    </div>
+    <div class="card">
+      <h2>Add a camera</h2>
+      <form id="add-device">
+        <div class="fields">
+          <label>Name <input name="devname" placeholder="boardcam" pattern="[a-z0-9][a-z0-9\-]{0,30}" required spellcheck="false"></label>
+          <label>SHA-256 from new_device_key.sh (optional) <input name="sha256" placeholder="leave empty to make a key here" spellcheck="false"></label>
+        </div>
+        <div class="row"><button class="primary" type="submit">Add</button></div>
+      </form>
+      <div id="new-key" hidden>
+        <p><b>Device key, shown once.</b> Put it in <code>xiao_bridge/device_secrets.h</code> as <code>DEVICE_KEY</code>. It isn't stored here.</p>
+        <pre id="new-key-value"></pre>
+        <div class="row"><button id="copy-key">Copy</button><button id="hide-key">I've saved it</button></div>
+      </div>
+      <div class="hint" style="margin-top:8px">Easiest: run <code>cloud/setup/new_device_key.sh NAME</code> on the Mac, then paste the hash it prints here.</div>
+    </div>
+  </div>
+</section>
+
+<div id="toast"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

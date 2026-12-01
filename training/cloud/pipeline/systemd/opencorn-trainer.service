@@ -1,0 +1,29 @@
+[Unit]
+Description=OpenCorn training (train full rounds, fair test, Hub publishing, rollbacks)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=opencorn
+Group=opencorn
+EnvironmentFile=/etc/opencorn/opencorn.env
+EnvironmentFile=/etc/opencorn/secrets.env
+# training needs S3 and the Hub, not SayGM
+UnsetEnvironment=SAYGM_API_KEY
+WorkingDirectory=/opt/opencorn/training/cloud/pipeline
+ExecStart=/opt/opencorn/venv/bin/python -u -m opencorn_pipeline.worker --only train
+# training takes every CPU for a while: let the device API go first
+Nice=10
+# if memory runs out, the training is what goes (never the device API), and the worker carries on and records it
+OOMScoreAdjust=800
+OOMPolicy=continue
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/opencorn
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target

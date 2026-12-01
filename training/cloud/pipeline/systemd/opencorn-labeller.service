@@ -1,0 +1,24 @@
+[Unit]
+Description=OpenCorn labelling (SayGM labellers + decider on new clips)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=opencorn
+Group=opencorn
+EnvironmentFile=/etc/opencorn/opencorn.env
+EnvironmentFile=/etc/opencorn/secrets.env
+# labelling needs SayGM and S3, not the Hub
+UnsetEnvironment=HUB_TOKEN
+WorkingDirectory=/opt/opencorn/training/cloud/pipeline
+ExecStart=/opt/opencorn/venv/bin/python -u -m opencorn_pipeline.worker --only label
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/opencorn
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
