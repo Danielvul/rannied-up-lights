@@ -202,7 +202,9 @@ def create_app(store=None):
             clips = rf.get("clips", [])
             rounds.append({k: rf.get(k) for k in ("round", "goal", "round_size", "status", "opened_at", "closed_at",
                                                   "training_started_at", "finished_at", "result", "error")}
-                          | {"clips": len(clips), "labelled": sum(1 for c in clips if c not in queue)})
+                          | {"clips": len(clips),
+                             # unknown until the labeller has reported its queue
+                             "labelled": sum(1 for c in clips if c not in queue) if act["labeller"] else None})
         cameras = []
         for n, fs, fi in zip(names, g["seen"], g["inst"]):
             inst = fi.result() or {}

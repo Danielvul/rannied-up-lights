@@ -40,8 +40,11 @@ class Activity:
     """state/activity/<part>.json. set() merges fields and writes at most every `every` seconds (force=True writes
     now); beat() rewrites it once a minute while idle, so the portal can tell the service is alive."""
 
-    def __init__(self, store, part, every=3.0, clock=time.monotonic):
+    def __init__(self, store, part, every=3.0, clock=time.monotonic, background=False):
+        """background=True (the services): S3 writes happen on a thread of their own, so a progress update never
+        holds up labelling or training (a write to Hippius takes 1-3 s). False (tests): written at once."""
         self.store, self.key, self.every, self.clock = store, settings.ACTIVITY.format(part), every, clock
+        self.background, self.waiting, self.cond = background, None, threading.Condition()
         self.data = {"part": part, "state": "starting", "since": iso(now())}
         self.written = None
         self.lock = threading.Lock()     # the labeller updates it from several threads
@@ -59,7 +62,7 @@ class Activity:
             due = force or self.written is None or self.clock() - self.written >= self.every
             snap = self._snapshot() if due else None
         if snap:
-            self._write(*snap)
+            self._send(*snap)
 
     def replace(self, **fields):
         """Start over with just these fields (keeps the part name and the daily totals)."""
@@ -67,13 +70,13 @@ class Activity:
             keep = {k: self.data[k] for k in ("part", "today") if k in self.data}
             self.data = {**keep, "since": iso(now()), **fields}
             snap = self._snapshot()
-        self._write(*snap)
+        self._send(*snap)
 
     def beat(self):
         with self.lock:
             snap = self._snapshot() if self.written is None or self.clock() - self.written >= 60 else None
         if snap:
-            self._write(*snap)
+            self._send(*snap)
 
     def _snapshot(self):
         """(sequence, copy of the data) to write; call holding self.lock."""
@@ -81,6 +84,36 @@ class Activity:
         self.written = self.clock()
         self.seq += 1
         return self.seq, json.loads(json.dumps(self.data))
+
+    def _send(self, seq, data):
+        """Write now, or (background) leave the copy for the writer thread, which always takes the newest."""
+        if not self.background:
+            return self._write(seq, data)
+        with self.cond:
+            if self.waiting is None or seq > self.waiting[0]:
+                self.waiting = (seq, data)
+            if not getattr(self, "writer", None):
+                self.writer = threading.Thread(target=self._writer, daemon=True, name=f"activity-{self.key}")
+                self.writer.start()
+            self.cond.notify()
+
+    def _writer(self):
+        while True:
+            with self.cond:
+                while self.waiting is None:
+                    self.cond.wait()
+                seq, data = self.waiting
+                self.waiting = None
+            self._write(seq, data)
+
+    def flush(self, timeout=30):
+        """Until the newest copy is written (background), e.g. before the service stops."""
+        end = time.monotonic() + timeout
+        while self.background and time.monotonic() < end:
+            with self.cond:
+                if self.waiting is None and self.wseq >= self.seq:
+                    return
+            time.sleep(0.05)
 
     def _write(self, seq, data):
         """The slow S3 write, outside self.lock so labelling never waits on it. An older copy that comes after

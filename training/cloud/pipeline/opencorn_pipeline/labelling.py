@@ -280,11 +280,11 @@ class Labeller:
             except Exception:  # noqa: BLE001  (one clip's crash mustn't stop the others; it's tried next pass)
                 traceback.print_exc()
                 return 0
+            if out is None:
+                return 0  # not unpacked yet, or tried again next pass: still waiting, so it stays in the queue
             with self.lock:
                 left.remove(prefix)
             self.show(queue=[ref(p) for p in left[:500]], queue_size=len(left))
-            if out is None:
-                return 0
             counts = {}
             for f in out["frames"]:
                 counts[f["source"]] = counts.get(f["source"], 0) + 1

@@ -23,13 +23,13 @@ MAX_TRIES = 2  # a round whose training dies part-way (not one that fails cleanl
 
 
 class Worker:
-    def __init__(self, store, hub, s, make_boxer=labelling.make_boxer, runner=None, report=True):
+    def __init__(self, store, hub, s, make_boxer=labelling.make_boxer, runner=None, report=True, background=False):
         self.store, self.hub, self.s = store, hub, s
         self.make_boxer = make_boxer
         self.runner = runner
         # the portal's Live tab: each service writes only its own file
-        self.label_act = Activity(store, "labeller") if report else NoActivity()
-        self.train_act = Activity(store, "trainer") if report else NoActivity()
+        self.label_act = Activity(store, "labeller", background=background) if report else NoActivity()
+        self.train_act = Activity(store, "trainer", background=background) if report else NoActivity()
         self.label_failures = {}  # clip -> passes where every frame failed, kept across passes
 
     def config(self):
@@ -135,7 +135,7 @@ def main():
     ap.add_argument("--sleep", type=float, default=20, help="seconds between passes when there's nothing to do")
     args = ap.parse_args()
     s = settings.Settings.from_env()
-    w = Worker(Store.from_settings(s), hubmod.from_settings(s), s)
+    w = Worker(Store.from_settings(s), hubmod.from_settings(s), s, background=True)
     if args.only == "train":  # the training service owns the model state too
         while True:
             w.run("state", once=True)

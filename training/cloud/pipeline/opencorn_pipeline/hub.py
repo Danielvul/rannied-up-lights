@@ -131,11 +131,18 @@ class OciHub:
         base = (f"{self.registry}/api/v2.0/projects/{project}/repositories/"
                 f"{urllib.parse.quote(repo, safe='')}/artifacts")
         auth = {"Authorization": self.token} if self.token else {}
-        status, _, body = self._http("GET", base + "?with_tag=true&page_size=100", auth, None)
-        if status != 200:
-            raise RuntimeError(f"list entries: HTTP {status}")
+        entries, page = [], 1
+        while True:
+            status, _, body = self._http("GET", f"{base}?with_tag=true&page_size=100&page={page}", auth, None)
+            if status != 200:
+                raise RuntimeError(f"list entries: HTTP {status}")
+            batch = json.loads(body)
+            entries += batch
+            if len(batch) < 100:
+                break
+            page += 1
         gone = []
-        for a in json.loads(body):
+        for a in entries:
             if a.get("tags"):
                 continue
             status, _, _ = self._http("DELETE", f"{base}/{a['digest']}", auth, None)

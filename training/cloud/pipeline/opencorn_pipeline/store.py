@@ -1,6 +1,7 @@
 """Hippius S3 (bucket opencorn), through boto3. Small helpers so the rest reads plainly."""
 
 import json
+import time
 from pathlib import Path
 
 import boto3
@@ -82,10 +83,36 @@ class Store:
     def put_file(self, key, path):
         self.s3.upload_file(str(path), self.bucket, key)
 
-    def update_json(self, key, changes):
-        """Read, change some fields, write. Re-read right before writing so we only touch our own
-        fields; S3 has no lock, so a write by the device API in the same instant can still be lost."""
-        obj = self.get_json(key, {}) or {}
-        obj.update(changes)
-        self.put_json(key, obj)
-        return obj
+    def update_json(self, key, changes, tries=5):
+        """Read, change some fields, write only if nobody wrote in between (If-Match on the ETag, as the device
+        API does), else read again and retry. A store without conditional writes gets a plain write."""
+        for i in range(tries):
+            try:
+                r = self.s3.get_object(Bucket=self.bucket, Key=key)
+                obj, etag = json.loads(r["Body"].read() or b"{}") or {}, r.get("ETag")
+            except ClientError as e:
+                if e.response["Error"]["Code"] not in ("404", "NoSuchKey", "NotFound"):
+                    raise
+                obj, etag = {}, None
+            obj.update(changes)
+            kw = {"Bucket": self.bucket, "Key": key, "Body": json.dumps(obj, indent=1).encode(),
+                  "ContentType": "application/json"}
+            if getattr(self, "_if_match", True):
+                kw["IfMatch" if etag else "IfNoneMatch"] = etag or "*"
+            try:
+                self.s3.put_object(**kw)
+                return obj
+            except ClientError as e:
+                code = e.response.get("Error", {}).get("Code", "")
+                status = e.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+                if code in ("PreconditionFailed", "ConditionalRequestConflict") or status in (409, 412):
+                    time.sleep(0.1 * (i + 1))
+                    continue
+                if code in ("NotImplemented", "InvalidArgument"):
+                    self._if_match = False  # no conditional writes here: plain read-modify-write from now on
+                    kw.pop("IfMatch", None)
+                    kw.pop("IfNoneMatch", None)
+                    self.s3.put_object(**kw)
+                    return obj
+                raise
+        raise RuntimeError(f"{key}: changed by someone else {tries} times in a row")

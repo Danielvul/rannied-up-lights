@@ -109,18 +109,23 @@ class Jobs:
         else:
             fn()
 
+    # waits between tries: Hippius S3 sometimes stalls for a minute or more, and a clip whose /done was already
+    # answered must not be lost to that (about 6 minutes in all before giving up)
+    BACKOFF_S = (2, 5, 10, 20, 40, 60, 90, 120)
+
     def _run(self):
         while True:
             name, fn = self.q.get()
-            for attempt in range(3):
+            for attempt, wait in enumerate(self.BACKOFF_S + (None,)):
                 try:
                     fn()
                     break
                 except Exception as e:  # noqa: BLE001
                     log.warning("job %s, try %d: %s", name, attempt + 1, e)
-                    time.sleep(2 * (attempt + 1))
-            else:
-                log.error("job %s gave up", name)
+                    if wait is None:
+                        log.error("job %s gave up", name)
+                    else:
+                        time.sleep(wait)
             self.q.task_done()
 
     def wait(self):

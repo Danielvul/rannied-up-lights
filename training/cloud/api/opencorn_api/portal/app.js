@@ -167,7 +167,7 @@ function drawRounds(rows) {
     const res = x.status === "failed" ? `<span class="bad" title="${esc(x.error || "")}">failed</span>` :
       r ? `${esc(r.version)} ${r.better ? `<span class="tag good">better</span>` : `<span class="tag">not better</span>`}` : "–";
     return `<tr><td>${esc(x.round)}</td><td>${esc(x.goal)}</td><td>${esc(x.clips)} / ${esc(x.round_size)}</td>` +
-      `<td>${esc(x.labelled)} / ${esc(x.clips)}</td><td>${statusTag(x.status)}</td><td>${res}</td></tr>`;
+      `<td>${x.labelled == null ? "?" : esc(x.labelled)} / ${esc(x.clips)}</td><td>${statusTag(x.status)}</td><td>${res}</td></tr>`;
   }).join("") || `<tr><td colspan="6" class="hint">No rounds yet</td></tr>`;
 }
 

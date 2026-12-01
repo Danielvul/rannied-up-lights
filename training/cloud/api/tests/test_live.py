@@ -1,11 +1,11 @@
 """What the portal's Live tab is built from: the activity feed, when each camera last called, and the switch from
 a "new" round to "improve" rounds."""
-from conftest import auth, jpeg, train_on, upload
+from conftest import T0, auth, jpeg, train_on, upload
 from opencorn_api import clipbin, state
 
 
 def kinds(store):
-    return [e["kind"] for e in state.recent_events(store, 100)][::-1]  # oldest first
+    return [e["kind"] for e in state.recent_events(store, 100, now=T0)][::-1]  # oldest first
 
 
 def test_mode_notes_the_camera(api, store, clock):
@@ -13,7 +13,7 @@ def test_mode_notes_the_camera(api, store, clock):
     assert api.get("/api/v1/mode", headers=auth()).json()["mode"] == "train"
     seen = store.get_json(state.SEEN.format("boardcam"))
     assert seen["last_call"] == "mode" and seen["mode"] == "train" and seen["last_seen"] == "2026-11-29T03:00:00Z"
-    ev = state.recent_events(store)[0]
+    ev = state.recent_events(store, now=T0)[0]
     assert ev["kind"] == "camera_started" and ev["device"] == "boardcam" and ev["mode"] == "train"
 
 
@@ -25,7 +25,7 @@ def test_upload_events_and_switch_to_improve(api, store, clock):
     assert r.json() == {"collected": 2, "round_size": 2, "training": True}
     k = kinds(store)  # (same instant on the test clock, so the last two can sort either way)
     assert k[:2] == ["clip_uploaded", "clip_uploaded"] and sorted(k[2:]) == ["goal_switched", "round_full"]
-    first, second = [e for e in state.recent_events(store)[::-1] if e["kind"] == "clip_uploaded"]
+    first, second = [e for e in state.recent_events(store, now=T0)[::-1] if e["kind"] == "clip_uploaded"]
     assert (first["collected"], first["round"], first["frames"]) == (1, 1, 3)
     assert (second["collected"], second["round_size"], second["round"]) == (2, 2, 1)
     assert store.get_json(state.CONFIG)["goal"] == "improve"
@@ -65,7 +65,7 @@ def test_offer_and_install_events(api, store, clock):
     assert kinds(store) == ["install_offered"]  # once, however often it's asked
     assert store.get_json(state.SEEN.format("boardcam"))["install"] == "v5"
     api.post("/api/v1/installed", json={"version": "v5", "ok": True, "error": None}, headers=auth())
-    ev = state.recent_events(store)[0]
+    ev = state.recent_events(store, now=T0)[0]
     assert ev["kind"] == "installed" and ev["ok"] is True and ev["version"] == "v5"
     seen = store.get_json(state.SEEN.format("boardcam"))
     assert seen["model"] == "v5" and seen["last_call"] == "installed"
@@ -79,7 +79,8 @@ def test_status_writes_seen_sparingly(api, store, clock):
     assert store.get_json(state.SEEN.format("boardcam"))["last_seen"] == first  # within 30 s: not rewritten
 
 
-def test_live(portal, api, store, clock):
+def test_live(portal, api, store, clock, monkeypatch):
+    monkeypatch.setattr(state, "now_utc", lambda: T0)  # the feed reads today's folder: the test clock's day
     train_on(store, clock, goal="new", round_new=2)
     api.get("/api/v1/mode", headers=auth())
     upload(api, store)
@@ -101,11 +102,12 @@ def test_live_counts_unlabelled(portal, api, store, clock):
     assert portal.get("/api/live").json()["rounds"][0]["labelled"] == 0
 
 
-def test_portal_actions_are_logged(portal, store):
+def test_portal_actions_are_logged(portal, store, monkeypatch):
+    monkeypatch.setattr(state, "now_utc", lambda: T0)  # the portal stamps its events with the real time
     h = {"X-OpenCorn": "1"}
     assert portal.post("/api/training", json={"on": True}, headers=h).status_code == 200
     assert portal.post("/api/devices", json={"name": "simcam"}, headers=h).status_code == 200
-    assert kinds(store) == ["training_on", "camera_added"]
+    assert sorted(kinds(store)) == ["camera_added", "training_on"]  # same instant on the pinned clock
 
 
 def test_background_answers_first_then_saves(store, clock, device):

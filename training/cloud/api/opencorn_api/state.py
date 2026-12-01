@@ -128,7 +128,8 @@ def recent_events(store, limit=60, now=None, days=2, known=None, pool=None):
     known = {} if known is None else known
     new = [k for k in keys if k not in known]
     for k, e in zip(new, (pool.map if pool else map)(store.get_json, new)):
-        known[k] = e
+        if e:
+            known[k] = e  # a failed read is tried again next time
     return [known[k] for k in keys if known.get(k)]
 
 

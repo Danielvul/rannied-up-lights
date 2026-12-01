@@ -113,3 +113,49 @@ def test_round_that_keeps_dying_is_given_up(world):  # noqa: F811
     assert store.get_json(rounds.round_key(1))["status"] == "failed"
     assert events(store)[-1]["kind"] == "training_failed"
     assert store.get_json(settings.PROGRESS_KEY)["training"] is False
+
+
+def test_background_writes_never_block_and_keep_the_newest(store):
+    import threading
+    gate = threading.Event()
+    act = Activity(store, "labeller", every=0, background=True)
+    orig = store.put_json
+    store.put_json = lambda k, d: (gate.wait(5), orig(k, d))  # a slow S3
+    import time
+    t = time.monotonic()
+    for i in range(20):
+        act.set(frames_done=i)
+    assert time.monotonic() - t < 1             # set() didn't wait on S3
+    gate.set()
+    act.flush()
+    assert store.get_json(settings.ACTIVITY.format("labeller"))["frames_done"] == 19
+
+
+def test_retried_clip_stays_in_the_queue(store):
+    put_clip(store, clip_id="20261129-000001-000", n=2)
+
+    class Down(FakeBoxer):
+        async def box_frame(self, img, prompt):
+            raise RuntimeError("SayGM down")
+    act = Activity(store, "labeller", every=0)
+    lab = labelling.Labeller(store, {"labellers": ["q", "g"], "decider": "d"}, make=lambda m: Down(m), activity=act)
+    assert lab.run() == 0
+    a = store.get_json(settings.ACTIVITY.format("labeller"))
+    assert a["queue"] == ["boardcam/20261129-000001-000"] and a["state"] != "idle"
+
+
+def test_update_json_retries_when_someone_wrote_in_between(store):
+    store.put_json("state/progress.json", {"collected": 1})
+    real_get = store.s3.get_object
+    calls = {"n": 0}
+
+    def get_then_someone_writes(**kw):
+        r = real_get(**kw)
+        if calls["n"] == 0:  # the device API writes right after our first read
+            calls["n"] += 1
+            store.put_json("state/progress.json", {"collected": 2})
+        return r
+    store.s3.get_object = get_then_someone_writes
+    out = store.update_json("state/progress.json", {"training": True})
+    assert out == {"collected": 2, "training": True}
+    assert store.get_json("state/progress.json") == {"collected": 2, "training": True}
