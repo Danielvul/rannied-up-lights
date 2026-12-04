@@ -20,14 +20,22 @@
 volatile bool v2fBusy = false;
 static int32_t v2fAddrCache = -1;  // high 24 bits last written to the address registers (READ_MODE bit 0)
 
+static bool v2fStarted = false;
+
 bool v2fBegin() {
-  static bool started = false;
-  if (started) return true;
+  if (v2fStarted) return true;
   Wire.setBufferSize(300);  // a page packet is 261 bytes; must be set before begin()
   if (!Wire.begin(V2F_SDA_PIN, V2F_SCL_PIN, V2F_I2C_HZ)) return false;
   Wire.setTimeOut(V2F_I2C_TIMEOUT_MS);
-  started = true;
+  v2fStarted = true;
   return true;
+}
+
+// Frees the I2C driver and its buffers (~2 KB) when a flash is over: the bridge needs the heap for TLS.
+void v2fEnd() {
+  if (!v2fStarted) return;
+  Wire.end();
+  v2fStarted = false;
 }
 
 bool v2fProbe() {
@@ -477,7 +485,10 @@ int v2fFlashModel(V2fRead src, void *ctx, uint32_t size, const uint8_t *sha, Str
   uint32_t len = (size + V2F_SECTOR - 1) & ~(uint32_t)(V2F_SECTOR - 1);
   if (!err && !v2fGuard(V2F_MODEL_START, len)) err = V2F_E_GUARD;
   if (!err && (!v2fBegin() || !v2fProbe())) err = V2F_E_I2C;
-  if (err) return res->err = err;
+  if (err) {
+    v2fEnd();
+    return res->err = err;
+  }
 
   V2fPart good;
   uint32_t goodLen = 0;
@@ -493,6 +504,7 @@ int v2fFlashModel(V2fRead src, void *ctx, uint32_t size, const uint8_t *sha, Str
     res->kept = v2fKeepGood(src, ctx, size, sha);  // the rollback for next time
     if (!res->kept) Serial.println("[v2f] couldn't keep a copy of this model on the ESP for next time");
     v2fBusy = false;
+    v2fEnd();
     return res->err = V2F_OK;
   }
 
@@ -510,6 +522,7 @@ int v2fFlashModel(V2fRead src, void *ctx, uint32_t size, const uint8_t *sha, Str
     Serial.println("[v2f] the V2 may have no working model now: flash one over its USB (v2_firmware/flash.py --model)");
   }
   v2fBusy = false;
+  v2fEnd();
   return err;
 }
 
@@ -527,7 +540,10 @@ int v2fRecover(Stream *uart, V2fProgress cb, bool *confirmed) {
     v2fSetPending(0);
     return V2F_E_NO_BACKUP;
   }
-  if (!v2fBegin() || !v2fProbe()) return V2F_E_I2C;  // marker kept: tried again next boot
+  if (!v2fBegin() || !v2fProbe()) {
+    v2fEnd();
+    return V2F_E_I2C;  // marker kept: tried again next boot
+  }
   v2fBusy = true;
   Serial.printf("[v2f] a model write was cut off: putting the previous model back (%lu bytes)\n", (unsigned long)goodLen);
   int code;
@@ -535,6 +551,7 @@ int v2fRecover(Stream *uart, V2fProgress cb, bool *confirmed) {
   if (err == V2F_OK || err == V2F_E_NO_BOOT || err == V2F_E_INVOKE) v2fSetPending(0);  // the bytes went in
   *confirmed = err == V2F_OK && uart;
   v2fBusy = false;
+  v2fEnd();
   return err;
 }
 

@@ -25,6 +25,13 @@
 #ifndef VM_TRUST_GEN_Y
 #define VM_TRUST_GEN_Y 1
 #endif
+// VM_TRUST_SLIM 1 (default): only ISRG Root X2 and Root YE, the ECDSA roots both Hippius hosts chain to today
+// (LE YE1 -> Root YE -> X2). Each TLS session parses every root: on the board (2026-12-04) the full set of six
+// peaked at ~72 KB per session and these two at ~62 KB, which is what lets a download or an upload fit in training
+// mode next to the clip buffer. If Hippius moves to an RSA or Google certificate, set 0 to trust all six again.
+#ifndef VM_TRUST_SLIM
+#define VM_TRUST_SLIM 1
+#endif
 
 // cloud/setup/opencorn-ca.pem (CN=OpenCorn CA, EC P-256, valid 2026-11-30 to 2036-11-27). Public: only the
 // certificate, never the key. A new CA means pasting the new file here and reflashing.
@@ -43,6 +50,7 @@ static const char OPENCORN_CA_PEM[] =
 "-----END CERTIFICATE-----\n";
 
 static const char PUBLIC_CA_PEM[] =
+#if !VM_TRUST_SLIM
 // ISRG Root X1. Let's Encrypt RSA root (macOS system roots). s3.hippius.com chains here via YE1 -> Root YE -> X2 -> X1.
 // SHA-256 96:BC:EC:06:26:49:76:F3:74:60:77:9A:CF:28:C5:A7:CF:E8:A3:C0:AA:E1:1A:8F:FC:EE:05:C0:BD:DF:08:C6, valid until Jun  4 11:04:38 2035 GMT
 "-----BEGIN CERTIFICATE-----\n"
@@ -76,6 +84,7 @@ static const char PUBLIC_CA_PEM[] =
 "mRGunUHBcnWEvgJBQl9nJEiU0Zsnvgc/ubhPgXRR4Xq37Z0j4r7g1SgEEzwxA57d\n"
 "emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=\n"
 "-----END CERTIFICATE-----\n"
+#endif
 // ISRG Root X2. Let's Encrypt ECDSA root (macOS system roots).
 // SHA-256 69:72:9B:8E:15:A8:6E:FC:17:7A:57:AF:B7:17:1D:FC:64:AD:D2:8C:2F:CA:8C:F1:50:7E:34:45:3C:CB:14:70, valid until Sep 17 16:00:00 2040 GMT
 "-----BEGIN CERTIFICATE-----\n"
@@ -92,6 +101,7 @@ static const char PUBLIC_CA_PEM[] =
 "tL4ndQavEi51mI38AjEAi/V3bNTIZargCyzuFJ0nN6T5U6VR5CmD1/iQMVtCnwr1\n"
 "/q4AaOeMSQ+2b1tbFfLn\n"
 "-----END CERTIFICATE-----\n"
+#if !VM_TRUST_SLIM
 // GTS Root R1. Google Trust Services RSA root (macOS system roots). *.hippius.com has had WE1/WR1 certs (Cloudflare edge).
 // SHA-256 D9:47:43:2A:BD:E7:B7:FA:90:FC:2E:6B:59:10:1B:12:80:E0:E1:C7:E4:E4:0F:A3:C6:88:7F:FF:57:A7:F4:CF, valid until Jun 22 00:00:00 2036 GMT
 "-----BEGIN CERTIFICATE-----\n"
@@ -140,6 +150,7 @@ static const char PUBLIC_CA_PEM[] =
 "9J+uHXqnLrmvT/aDHQ4thQEd0dlq7A/Cr8deVl5c1RxYIigL9zC2L7F8AjEA8GE8\n"
 "p/SgguMh1YQdc4acLa/KNJvxn7kjNuK8YAOdgLOaVsjh4rsUecrNIdSUtUlD\n"
 "-----END CERTIFICATE-----\n"
+#endif
 // ISRG Root YE. Let's Encrypt Gen Y ECDSA root, from letsencrypt.org/certs/gen-y/root-ye.pem. Only needed if a server sends the short chain.
 // SHA-256 E1:4F:FC:AD:5B:00:25:73:10:06:CA:A4:3A:12:1A:22:D8:E9:70:0F:4F:B9:CF:85:2F:02:A7:08:AA:5D:56:66, valid until Sep  2 23:59:59 2045 GMT
 #if VM_TRUST_GEN_Y
@@ -156,6 +167,7 @@ static const char PUBLIC_CA_PEM[] =
 "onyF377c+MM1oqVNs17sgu7F9YKZwgLmVbeOMDbKAXHtKMDLbiGllCcs8f47\n"
 "-----END CERTIFICATE-----\n"
 #endif
+#if !VM_TRUST_SLIM
 // ISRG Root YR. Let's Encrypt Gen Y RSA root, from letsencrypt.org/certs/gen-y/root-yr.pem (fingerprint also found on crt.sh).
 // SHA-256 E5:7B:7E:6F:15:0C:41:91:02:E8:D5:C0:55:72:9F:F9:67:B9:D1:A8:29:BF:00:CE:C8:9C:A6:04:EB:F4:A8:6F, valid until Sep  2 23:59:59 2045 GMT
 #if VM_TRUST_GEN_Y
@@ -189,5 +201,6 @@ static const char PUBLIC_CA_PEM[] =
 "To9TUwat3wUA6cwXh1EfpS/3fJ0aGah5hdpRyoCLDlsSn8tkrjMfFFX0viC+GxHc\n"
 "sI1ANRYvqSFC2X1VRZfDg+wD6E21BccmifG4yWc=\n"
 "-----END CERTIFICATE-----\n"
+#endif
 #endif
 ;

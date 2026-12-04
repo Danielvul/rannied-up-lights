@@ -288,20 +288,27 @@ static int vmJson(const char *method, const char *path, const char *body, JsonDo
 
 // ---- the device API ----
 
-// GET /mode, once at startup. Any failure or timeout means play (returns false).
-bool vmAskMode(VmModeInfo *out) {
-  VmModeInfo m = {false, "", 0, 0, 0};
+// GET /mode into m (play unless the VM clearly says train).
+static int vmModeQuery(VmModeInfo *m) {
+  *m = {false, "", 0, 0, 0};
   JsonDocument doc;
-  uint32_t t0 = millis();
   int err = vmJson("GET", "/mode", nullptr, doc, VM_MODE_TIMEOUT_MS);
   if (!err) {
     const char *mode = doc["mode"] | "play";
-    m.train = strcmp(mode, "train") == 0;
-    strlcpy(m.goal, doc["goal"] | "", sizeof(m.goal));
-    m.roundSize = doc["round_size"] | 0;
-    m.collected = doc["collected"] | 0;
-    m.expiresInS = doc["expires_in_s"] | 0;
+    m->train = strcmp(mode, "train") == 0;
+    strlcpy(m->goal, doc["goal"] | "", sizeof(m->goal));
+    m->roundSize = doc["round_size"] | 0;
+    m->collected = doc["collected"] | 0;
+    m->expiresInS = doc["expires_in_s"] | 0;
   }
+  return err;
+}
+
+// GET /mode, once at startup. Any failure or timeout means play (returns false).
+bool vmAskMode(VmModeInfo *out) {
+  VmModeInfo m;
+  uint32_t t0 = millis();
+  int err = vmModeQuery(&m);
   Serial.printf("[vm] mode: %s (%s, %u ms)\n", m.train ? "train" : "play", err ? "failed, so play" : "from the VM",
                 (unsigned)(millis() - t0));
   if (out) *out = m;
@@ -313,17 +320,9 @@ void vmTicketFree(VmClipTicket *t) {
   t->uploadUrl = nullptr;
 }
 
-// POST /clips: asks for a one-time upload link. trigger is "motion" or "model". With VM_SEND_CLIP_SIZE it also
-// sends the frozen clip's size: the VM signs it into the link, so S3 takes exactly that many bytes and no more.
-int vmStartClip(const char *trigger, uint16_t frames, VmClipTicket *t) {
+// POST /clips with a JSON body, into t.
+static int vmPostClips(const char *body, VmClipTicket *t) {
   memset(t, 0, sizeof(*t));
-  if (strcmp(trigger, "motion") && strcmp(trigger, "model")) return VM_E_CONFIG;
-  char body[80];
-  uint32_t size = VM_SEND_CLIP_SIZE ? clipBinSize() : 0;
-  if (size && size <= VM_UPLOAD_MAX)
-    snprintf(body, sizeof(body), "{\"trigger\":\"%s\",\"frames\":%u,\"size\":%lu}", trigger, frames, (unsigned long)size);
-  else
-    snprintf(body, sizeof(body), "{\"trigger\":\"%s\",\"frames\":%u}", trigger, frames);
   JsonDocument doc;
   int err = vmJson("POST", "/clips", body, doc, VM_TIMEOUT_MS);
   if (err) return err;
@@ -335,6 +334,25 @@ int vmStartClip(const char *trigger, uint16_t frames, VmClipTicket *t) {
   return t->uploadUrl ? VM_OK : VM_E_MEMORY;
 }
 
+// POST /clips for a frozen clip: asks for a one-time upload link. trigger is "motion" or "model". With
+// VM_SEND_CLIP_SIZE it also sends the clip's size: the VM signs it into the link, so S3 takes exactly that many
+// bytes and no more. Used when there's no fresh prefetched link.
+int vmStartClip(const char *trigger, uint16_t frames, VmClipTicket *t) {
+  memset(t, 0, sizeof(*t));
+  if (strcmp(trigger, "motion") && strcmp(trigger, "model")) return VM_E_CONFIG;
+  char body[80];
+  uint32_t size = VM_SEND_CLIP_SIZE ? clipBinSize() : 0;
+  if (size && size <= VM_UPLOAD_MAX)
+    snprintf(body, sizeof(body), "{\"trigger\":\"%s\",\"frames\":%u,\"size\":%lu}", trigger, frames, (unsigned long)size);
+  else
+    snprintf(body, sizeof(body), "{\"trigger\":\"%s\",\"frames\":%u}", trigger, frames);
+  return vmPostClips(body, t);
+}
+
+// POST /clips with {}: a link for the next throw, fetched ahead (CONTRACT.md). No size is signed into it, so it
+// takes any clip up to 512 KB (the VM checks at /done); the trigger goes with /done instead.
+int vmNewTicket(VmClipTicket *t) { return vmPostClips("{}", t); }
+
 // (Here, not in vm_client.h: a function body in the header would make Arduino put its generated prototypes
 // above the sketch's includes.) Passes writes on until a deadline, then refuses them. One write can still stall for the socket's own timeout,
 // but no new one starts after the deadline (the upload's 30 s covers sending the body too).
@@ -342,7 +360,12 @@ class VmDeadlinePrint : public Print {
  public:
   VmDeadlinePrint(Print &out, uint32_t deadline) : out_(out), deadline_(deadline) {}
   size_t write(uint8_t c) override { return write(&c, 1); }
-  size_t write(const uint8_t *p, size_t n) override { return (int32_t)(deadline_ - millis()) > 0 ? out_.write(p, n) : 0; }
+  size_t write(const uint8_t *p, size_t n) override {
+    if ((int32_t)(deadline_ - millis()) <= 0) return 0;
+    size_t w = out_.write(p, n);
+    vTaskDelay(1);  // a breath between pieces: loop() keeps the strip and the camera link smooth
+    return w;
+  }
   bool late() const { return (int32_t)(deadline_ - millis()) <= 0; }
 
  private:
@@ -399,17 +422,19 @@ int vmUploadClip(const VmClipTicket *t) {
   bool again = err == VM_E_CONNECT || err == VM_E_TIMEOUT || err == VM_E_PROTOCOL || (err == VM_E_HTTP && vmLastHttp >= 500);
   if (again) {
     Serial.printf("[vm] upload failed (%d), sending it once more\n", err);
+    vTaskDelay(pdMS_TO_TICKS(1000));  // lets the network stack let go of the dropped connection's buffers first
     err = vmPutClip(host, port, path, size);
   }
   return err;
 }
 
-// POST /clips/<id>/done: the VM unpacks it and moves the bar.
-int vmClipDone(const char *clipId, VmDone *out) {
-  char path[64];
+// POST /clips/<id>/done: the VM unpacks it and moves the bar. trigger ("motion"/"model", or null) goes in the body.
+int vmClipDone(const char *clipId, const char *trigger, VmDone *out) {
+  char path[64], body[32];
   snprintf(path, sizeof(path), "/clips/%s/done", clipId);
+  if (trigger && *trigger) snprintf(body, sizeof(body), "{\"trigger\":\"%s\"}", trigger);
   JsonDocument doc;
-  int err = vmJson("POST", path, nullptr, doc, VM_TIMEOUT_MS);
+  int err = vmJson("POST", path, trigger && *trigger ? body : nullptr, doc, VM_TIMEOUT_MS);
   if (err) return err;
   if (out) {
     out->collected = doc["collected"] | 0;
@@ -518,7 +543,10 @@ static bool vmSinkModel(void *ctx, const uint8_t *data, size_t n) {
     size_t k = min((size_t)(4096 - d->bufN), n);
     memcpy(d->buf + d->bufN, data, k);
     d->bufN += k, d->got += k, data += k, n -= k;
-    if (d->bufN == 4096 && !vmDlFlush(d)) return false;
+    if (d->bufN == 4096) {
+      if (!vmDlFlush(d)) return false;
+      vTaskDelay(1);  // a breath after each 4 KB: loop() keeps drawing
+    }
   }
   return true;
 }
@@ -634,6 +662,7 @@ int vmDownloadModel(const VmInstall *in, VmModelFile *out) {
 
 VmDone vmLastDone = {0, 0, false};
 VmStatus vmLastStatus = {};
+VmModeInfo vmLastMode = {false, "", 0, 0, 0};
 uint32_t vmStatusCount = 0;
 // The job's state crosses between the job's task and loop(): written with release, read with acquire, so
 // everything the job wrote (vmLastDone, vmLastStatus, vmModel, vmJobErr) is seen once its end is seen.
@@ -643,33 +672,58 @@ static void vmJobSetState(VmJobState s) { __atomic_store_n(&vmJobSt, (uint32_t)s
 static VmJob vmJobKind = VM_JOB_NONE;
 static int vmJobErr = VM_OK;
 static char vmJobTrigger[8] = "motion";
+static char vmJobClipId[32] = "";
+static VmClipTicket vmJobLink = {"", nullptr, 0};  // the clip job's prefetched link (taken over), or none
+VmClipTicket vmTicket = {"", nullptr, 0};          // the prefetched link for the next throw, from vmJobTicket
+uint32_t vmTicketAt = 0;                           // millis() when it came
+char vmLastClipId[32] = "";                        // the clip the last clip job put on S3
 static char vmJobVersion[32] = "";
 static bool vmJobOk = false;
 static char vmJobError[64] = "";
 
+static TaskHandle_t vmJobHandle = nullptr;
+static uint32_t vmJobStackLeft = 0, vmJobLowest = 0;
+
 static void vmJobTask(void *) {
   int err = VM_OK;
   switch (vmJobKind) {
-    case VM_JOB_CLIP: {
-      VmClipTicket t;  // the clip is already marked sending (vmJobClip); loop() releases it when this job is over
-      err = vmStartClip(vmJobTrigger, clipFrameCount(), &t);
+    case VM_JOB_CLIP: {  // the PUT only; /done is its own job (vmJobDone), so the camera can go on at once
+      // The clip is already marked sending (vmJobClip); loop() releases it when this job is over.
+      VmClipTicket t = vmJobLink;
+      vmJobLink.uploadUrl = nullptr;
+      bool prefetched = t.uploadUrl != nullptr;
+      if (!prefetched) err = vmStartClip(vmJobTrigger, clipFrameCount(), &t);
       if (!err) err = vmUploadClip(&t);
-      if (!err) {
-        err = vmClipDone(t.clipId, &vmLastDone);
-        // No answer: once more for the same clip_id (the VM counts a clip once, however often /done comes).
-        // Never a new POST /clips for the same photos: that would count them twice.
-        if (err == VM_E_TIMEOUT || err == VM_E_CONNECT) {
-          Serial.printf("[vm] /done for %s got no answer (%d), asking once more\n", t.clipId, err);
-          err = vmClipDone(t.clipId, &vmLastDone);
-        }
+      if (err && prefetched && err == VM_E_HTTP && vmLastHttp >= 400 && vmLastHttp < 500) {
+        Serial.printf("[vm] the prefetched link was refused (HTTP %d): asking for a fresh one\n", vmLastHttp);
+        vmTicketFree(&t);
+        err = vmStartClip(vmJobTrigger, clipFrameCount(), &t);
+        if (!err) err = vmUploadClip(&t);
       }
+      vmLastClipId[0] = 0;
+      if (!err) strlcpy(vmLastClipId, t.clipId, sizeof(vmLastClipId));
       vmTicketFree(&t);
-      if (!err) {  // CONTRACT: ask /status after each upload
+      break;
+    }
+    case VM_JOB_DONE:
+      err = vmClipDone(vmJobClipId, vmJobTrigger, &vmLastDone);
+      // No answer: once more for the same clip_id (the VM counts a clip once, however often /done comes).
+      // Never a new POST /clips for the same photos: that would count them twice.
+      if (err == VM_E_TIMEOUT || err == VM_E_CONNECT) {
+        Serial.printf("[vm] /done for %s got no answer (%d), asking once more\n", vmJobClipId, err);
+        err = vmClipDone(vmJobClipId, vmJobTrigger, &vmLastDone);
+      }
+      if (!err) {  // CONTRACT: ask /status after each upload (same kept-alive session)
         vmStatusFree(&vmLastStatus);
         if (vmStatus(&vmLastStatus)) vmStatusFree(&vmLastStatus);
       }
       break;
-    }
+    case VM_JOB_TICKET:
+      vmTicketFree(&vmTicket);
+      err = vmNewTicket(&vmTicket);
+      if (!err) vmTicketAt = millis();
+      else vmTicketFree(&vmTicket);
+      break;
     case VM_JOB_STATUS:
       vmStatusFree(&vmLastStatus);
       err = vmStatus(&vmLastStatus);
@@ -677,6 +731,13 @@ static void vmJobTask(void *) {
     case VM_JOB_DOWNLOAD:
       err = vmLastStatus.hasInstall ? vmDownloadModel(&vmLastStatus.install, &vmModel) : VM_E_CONFIG;
       break;
+    case VM_JOB_MODE: {
+      VmModeInfo m;
+      err = vmModeQuery(&m);
+      vmClose();  // play mode keeps no session: it would hold ~45 KB until the next check
+      if (!err) vmLastMode = m;
+      break;
+    }
     case VM_JOB_INSTALLED:
       err = vmInstalled(vmJobVersion, vmJobOk, vmJobError);
       break;
@@ -684,15 +745,23 @@ static void vmJobTask(void *) {
       break;
   }
   vmJobErr = err;
+  vmJobStackLeft = uxTaskGetStackHighWaterMark(nullptr);
   vmJobSetState(err ? VM_JOB_FAILED : VM_JOB_OK);
-  vTaskDelete(nullptr);
+  // Wait to be deleted by vmJobPoll(). A task that deletes itself is only freed by the idle task, which barely runs
+  // while loop() is busy with the photo stream: its 8 KB stack used to stay taken well after the job.
+  for (;;) vTaskSuspend(nullptr);
 }
 
+// The job runs at loopTask's priority (1): they share the CPU in turns, so loop() keeps drawing even during a TLS
+// handshake (which can't be split up). Lower would starve the job while loop() is busy; higher would starve loop().
 static bool vmJobStart(VmJob job) {
-  if (vmJobState() == VM_JOB_RUNNING) return false;
+  if (vmJobState() == VM_JOB_RUNNING || vmJobHandle) return false;
   vmJobKind = job;
   vmJobSetState(VM_JOB_RUNNING);
-  if (xTaskCreate(vmJobTask, "vm", VM_JOB_STACK, nullptr, 1, nullptr) != pdPASS) {
+  heap_caps_monitor_local_minimum_free_size_start();  // the job's own low point, read in vmJobPoll()
+  if (xTaskCreate(vmJobTask, "vm", VM_JOB_STACK, nullptr, 1, &vmJobHandle) != pdPASS) {
+    heap_caps_monitor_local_minimum_free_size_stop();
+    vmJobHandle = nullptr;
     vmJobErr = VM_E_MEMORY;
     vmJobSetState(VM_JOB_IDLE);  // nothing started: nothing to poll
     return false;
@@ -700,15 +769,36 @@ static bool vmJobStart(VmJob job) {
   return true;
 }
 
-// Upload the frozen clip: POST /clips, PUT, POST done, then GET /status. trigger "motion" or "model".
-// The clip buffer stops taking photos here, before the job starts; the caller releases it after vmJobPoll().
-bool vmJobClip(const char *trigger) {
+// Upload the frozen clip: the PUT to a prefetched link (link: taken over, the caller's copy is emptied), or with
+// link null (or empty) POST /clips first. trigger "motion" or "model". On success vmLastClipId names the clip, for
+// vmJobDone. The clip buffer stops taking photos here, before the job starts; the caller releases it after
+// vmJobPoll().
+bool vmJobClip(const char *trigger, VmClipTicket *link) {
   if (clipGetState() != CLIP_READY || !clipFrameCount() || vmBusy()) return false;
   strlcpy(vmJobTrigger, trigger, sizeof(vmJobTrigger));
+  vmTicketFree(&vmJobLink);
+  if (link && link->uploadUrl) {
+    vmJobLink = *link;
+    link->uploadUrl = nullptr;
+  }
   clipMarkSending();
-  return vmJobStart(VM_JOB_CLIP);
+  if (vmJobStart(VM_JOB_CLIP)) return true;
+  vmTicketFree(&vmJobLink);
+  return false;
 }
+
+// POST /clips/<id>/done with {"trigger"}, then GET /status. The answer lands in vmLastDone.
+bool vmJobDone(const char *clipId, const char *trigger) {
+  if (vmBusy()) return false;
+  strlcpy(vmJobClipId, clipId, sizeof(vmJobClipId));
+  strlcpy(vmJobTrigger, trigger ? trigger : "", sizeof(vmJobTrigger));
+  return vmJobStart(VM_JOB_DONE);
+}
+
+// POST /clips {} -> vmTicket and vmTicketAt: the next throw's link, fetched ahead.
+bool vmJobTicket() { return vmJobStart(VM_JOB_TICKET); }
 bool vmJobStatus() { return vmJobStart(VM_JOB_STATUS); }
+bool vmJobMode() { return vmJobStart(VM_JOB_MODE); }
 bool vmJobDownload() { return vmJobStart(VM_JOB_DOWNLOAD); }
 bool vmJobInstalled(const char *version, bool ok, const char *error) {
   strlcpy(vmJobVersion, version, sizeof(vmJobVersion));
@@ -722,10 +812,20 @@ VmJobState vmJobPoll(int *err) {
   VmJobState s = vmJobState();
   if (s == VM_JOB_OK || s == VM_JOB_FAILED) {
     if (err) *err = vmJobErr;
+    if (vmJobHandle) {
+      vTaskDelete(vmJobHandle);  // from here (not itself), so its stack is freed now
+      vmJobHandle = nullptr;
+    }
+    vmJobLowest = heap_caps_get_minimum_free_size(MALLOC_CAP_DEFAULT);
+    heap_caps_monitor_local_minimum_free_size_stop();
     vmJobSetState(VM_JOB_IDLE);
   }
   return s;
 }
+
+// The last finished job's lowest free heap, and how much of its stack it never used (both in bytes)
+uint32_t vmJobLowestFree() { return vmJobLowest; }
+uint32_t vmJobStackSpare() { return vmJobStackLeft; }
 
 bool vmBusy() { return vmJobState() == VM_JOB_RUNNING; }
 

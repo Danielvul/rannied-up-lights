@@ -138,6 +138,7 @@ struct V2fResult {
 
 // ---- calls (v2_flasher.ino) ----
 bool v2fBegin();                         // Wire on D4/D5
+void v2fEnd();                           // frees Wire again (v2fFlashModel and v2fRecover do it when they're done)
 bool v2fProbe();                         // 0x28 ACKs
 int v2fAhbRead(uint32_t addr, uint32_t *val, uint8_t mode);  // one 32-bit word through the back door
 int v2fReadFlash(uint32_t off, uint8_t *buf, size_t n, uint8_t mode);  // model area only, via XIP (diagnostic only)

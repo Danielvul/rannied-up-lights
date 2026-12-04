@@ -158,3 +158,28 @@ def test_retry_after_round_closed_gets_the_full_bar(api, store, clock):
     assert r.json()["collected"] == 2
     again = api.post(f"/api/v1/clips/{clip_id}/done", headers=auth()).json()
     assert again == r.json() and kinds(store).count("clip_uploaded") == 2
+
+
+def test_mode_is_never_stale_after_training_is_turned_on(store, clock, device):
+    """The real server's cache answers old copies while it refreshes; /mode must read the switch fresh."""
+    from fastapi.testclient import TestClient
+    from opencorn_api import device_app
+    app = device_app.create_app(store, cache_ttl=60, clock=clock, background=True)
+    with TestClient(app) as api:
+        assert api.get("/api/v1/mode", headers=auth()).json()["mode"] == "play"   # caches the "play" settings
+        train_on(store, clock)                                                    # turned on in the portal
+        assert api.get("/api/v1/mode", headers=auth()).json()["mode"] == "train"  # the next camera start sees it
+
+
+def test_link_fetched_before_the_throw(api, store, clock):
+    """The camera asks for its next link early (no size, no trigger yet) and says what started the clip in /done."""
+    train_on(store, clock)
+    j = api.post("/api/v1/clips", json={}, headers=auth()).json()           # before the throw: nothing known yet
+    store.put(f"clips/boardcam/{j['clip_id']}/clip.bin", clipbin.pack([(0, 80, jpeg())]))
+    r = api.post(f"/api/v1/clips/{j['clip_id']}/done", json={"trigger": "model"}, headers=auth())
+    assert r.status_code == 200 and r.json()["collected"] == 1
+    assert store.get_json(f"clips/boardcam/{j['clip_id']}/meta.json")["trigger"] == "model"
+    clip2 = api.post("/api/v1/clips", json={"trigger": "motion", "frames": 1}, headers=auth()).json()["clip_id"]
+    store.put(f"clips/boardcam/{clip2}/clip.bin", clipbin.pack([(0, 0, jpeg())]))
+    assert api.post(f"/api/v1/clips/{clip2}/done", headers=auth()).status_code == 200  # no body: as before
+    assert store.get_json(f"clips/boardcam/{clip2}/meta.json")["trigger"] == "motion"

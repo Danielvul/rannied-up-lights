@@ -150,16 +150,18 @@ The code is `xiao_bridge/sound.ino`, ported from `leds.ino`. A small synth plays
 
 The code is `xiao_bridge/training.ino`, with `vm_client.ino` (the calls to the VM, in the background) and `v2_flasher.ino` (writes a new model into the V2). The cloud side is `cloud/CONTRACT.md`. At startup the ESP asks the VM `GET /mode`, once. Training only if the VM clearly says train: no internet, no `device_secrets.h`, a revoked key, no answer within 8 seconds or any error means play. Play mode is unchanged.
 
-Turn training on in the portal (`cloud/setup/portal.sh`), then restart the ESP (power off and on). When the VM's training time runs out, or it says training is off, the camera stops taking clips, lets a model that's still training finish and install, then restarts by itself and plays.
+Turn training on in the portal (`cloud/setup/portal.sh`). No restart needed: in play mode the ESP asks the VM every 30 seconds (in the background, and not while a laptop viewer is connected), and within about 30 seconds it beeps and restarts itself into training mode. Stop training in the portal as before. When the VM's training time runs out, or it says training is off, the camera stops taking clips, lets a model that's still training finish and install, then restarts by itself and plays.
 
-- Blue bar: one section per clip in the round (the VM says how many: `round_new`, then `round_improve`). The next section pulses.
-- Rising two notes (a question) and a glimmer along the whole strip: a clip is being captured and sent to Hippius S3. White means motion only; gold means the board's model saw a bag in it. A throw that makes no sound wasn't caught.
-- Falling notes back home (the answer) and a short flash: the VM has the clip. A full bar plays coins; the VM then trains a model (a violet wave behind the bar) while the next round collects.
+- Blue bar: one section per clip in the round (the VM says how many: `round_new`, then `round_improve`). It fills from the left as you look at it (`STRIP_REVERSED 1` in `training.ino`, because LED 0 is at the right end; set 0 if the strip is turned round). The next section pulses.
+- Rising two notes (a question) and a smooth wave of light running along the whole strip, the same way the bar fills: a clip is being captured and sent to Hippius S3. White means motion only; gold (the whole strip turns gold, also over the blue) means the board's model saw a bag in it. A throw that makes no sound wasn't caught.
+- Falling notes back home (the answer) and a short flash: the clip is on S3 and counted. The shimmer lasts about 2.5-3.5 seconds a throw: half a second of recording plus the upload, whose link was fetched ahead. The VM confirms the clip in the background a few seconds later (`/done`), and the next throw can be caught straight away. If the VM counts differently the bar is corrected forward, never back within a round. A full bar plays coins; the VM then trains a model (a violet wave behind the bar) while the next round collects.
 - Green sparkle and fanfare: the new model is better. Red glow and dun dun dun: it's worse.
 - A better model then downloads in the background, and the strip fills violet for about a minute while it's written into the V2. Falling notes: it's in. Dun dun dun: it didn't go in, or didn't load. Then the ESP writes back the previous good model it keeps (a copy of the last model that installed and ran); before the first good install there is none, and the V2 may be left without a working model until you flash one over its USB (see "Train a model and flash it to the V2"). The V2's flash is never read: that doesn't work over I2C on this board. The ESP tells the VM (`POST /installed`) when it worked, and when the model itself was at fault (the VM then drops it). A failure on the camera's side (I2C, page CRC or timeout) is only logged, unless `REPORT_CAMERA_FAULTS` is 1.
 - The ring stays white (it lights the photos), or red when the V2 isn't answering, and then training pauses. If the V2 stays silent for 15 seconds the ESP restarts it.
 
-Settings at the top of `training.ino`: `INSTALL_MODELS` (1 = flash better models into the V2, 0 = just show the result), `STATUS_EVERY_MS`, `MOTION_PERMILLE`, `CLIP_AFTER_MS`. In `vm_client.h`: `VM_SEND_CLIP_SIZE` (set 0 if every upload fails with HTTP 403).
+Settings at the top of `training.ino`: `INSTALL_MODELS` (1 = flash better models into the V2, 0 = just show the result), `STATUS_EVERY_MS`, `MOTION_PERMILLE`, `MOTION_NOISE_FACTOR`, `CLIP_AFTER_MS`, `STRIP_REVERSED`. In `vm_client.h`: `VM_SEND_CLIP_SIZE` (set 0 if every upload fails with HTTP 403).
+
+How motion is decided: every photo's size is compared with the empty scene's usual size. While nothing moves the ESP also learns how much the size normally wobbles (paper moving in the wind, light flicker). A photo counts as motion when its size changes by more than 1% (`MOTION_PERMILLE`) and by more than 3 times that normal wobble (`MOTION_NOISE_FACTOR`). One photo is enough, so a fast bag isn't missed. The board's model seeing a bag always starts a clip, wobble or not. Each motion clip logs `Training: motion, size change 4.2%, normal wobble 0.6% (needs 1.8%)`: if the wind keeps starting clips, raise `MOTION_NOISE_FACTOR` above the wobble those lines show; if real throws are missed, lower it.
 
 What the ESP log (`tools/esp_log.py`, or any serial monitor at 115200) should show after a start, in training mode:
 
@@ -182,16 +184,26 @@ Training: VM status: 3 of 25 clips, no model training, last result v4, nothing t
 Training mode: V2 running the model, with photos
 ```
 
-and for each throw:
+and for each throw (the shimmer runs from the first line to `is up`):
 
 ```
-Training: motion, capturing a clip
-Training: uploading 15 photos, 43500 bytes
-[vm] upload 43500 bytes, 15 photos: ok (HTTP 200, 2000 ms)
-Training: clip 4 of 25 is up
+Training: motion, size change 4.2%, normal wobble 0.6% (needs 1.8%)
+[vm] heap before upload: free ..., biggest block ..., lowest ever ...
+Training: uploading 11 photos, 44811 bytes (link fetched ahead)
+[vm] upload 44811 bytes, 11 photos: ok (HTTP 200, 2000 ms)
+[vm] heap after upload: free ..., biggest block ..., lowest during it ..., job stack spare ...
+Training: clip 4 of 25 is up, the VM confirms it in the background
+[vm] heap before /done: ...
+[vm] /done for 20261204-031502-123: the VM has 4 of 25
+[vm] heap after /done: ...
+[vm] heap before link: ...
+Training: next upload link ready (20261204-031509-456)
+[vm] heap after link: ...
 ```
 
-In play mode the start says `[vm] mode: play (from the VM, ...)` (or `(failed, so play, ...)` with no VM) and then `Game mode: V2 running the model`, as before. Write down the `[vm] heap` lines from the first start: they replace the estimates in `esp_modules/vm_client/README.md`. In training mode an upload needs about 60,000 free (a TLS session, the job's stack and the answer), with a `biggest block` of at least about 20,000. Less than that after `startLink` and uploads will fail for lack of memory.
+At the start of training mode the first link is fetched the same way (`Training: next upload link ready`). A link older than 8 minutes is fetched again. If a throw comes while there's no link yet, it says `(asking for a link first)` and takes about 2 seconds longer.
+
+In play mode the start says `[vm] mode: play (from the VM, ...)` (or `(failed, so play, ...)` with no VM) and then `Game mode: V2 running the model`, as before. About 30 seconds later: `[vm] heap before the first play-mode check`, `[vm] heap after the first play-mode check` and `[vm] play-mode check: play (...)`. Write down the `[vm] heap` lines from the first start: they replace the estimates in `esp_modules/vm_client/README.md`. In training mode an upload needs about 70,000 free (a TLS session peaks at ~62 KB, plus the job's 8 KB stack), with a `biggest block` of at least about 20,000. `lowest during it` in the `heap after upload` line is the margin that was left: under about 10,000 is too close.
 
 | Log line | Meaning |
 |---|---|
@@ -202,12 +214,20 @@ In play mode the start says `[vm] mode: play (from the VM, ...)` (or `(failed, s
 | `Training: upload failed (-8, ...)` | Out of memory: send the `[vm] heap` lines |
 | `Training: upload failed (-3, ...)` | Timed out (the VM gets 15 s a call, S3 30 s): slow internet or Hippius. The clip is dropped, the bar doesn't move |
 | `[vm] /done for ... got no answer, asking once more` | Normal now and then: the VM counts that clip once |
+| `[vm] play-mode check: play (3000 ms), asking every 30 s` | Play mode, 30 s after the start: the VM was asked and said play. Printed once (and again after failures) |
+| `[vm] training was turned on in the portal: restarting into training mode` | The 30 s check saw training on: a beep, then the ESP restarts and comes up in training mode |
+| `[vm] play-mode check failed (...): still playing, trying again` | No internet or the VM didn't answer: the camera keeps playing and asks again every 30 s |
 | `V2 receive buffer cut to ... bytes` | Memory was split up after `/mode`; the camera still works, with less slack for WiFi hiccups |
 | `[v2f] ACK 5 ms after the reset, ISP on, control word reads back 0288208f` | Normal start of a model write: the V2 is reset and caught in its ISP window |
 | `[v2f] no ACK from 0x28 ...` or `expected 0288208f: the ISP engine didn't take it` | Nothing was written; the V2 boots its old model. Check D3/D4/D5 and send the log |
 | `[v2f] CRC error at ...` or `page program timeout` | The write failed partway. The previous good model goes back if there is one; otherwise flash the V2 over its USB |
 | `Training: flashing ... took 25 s: ok (...)` | The new model is in and running, and kept on the ESP as the previous good model |
 | `A model write into the V2 was cut off: putting the previous model back` | The power went during a flash. The ESP writes its previous good model back before anything else; `Previous model back: ok, it runs` means done. If it says `I2C error`, it tries again at the next start. `No previous model on the ESP` means flash the V2 over its USB |
+| `Training: motion, size change 4.2%, normal wobble 0.6% (needs 1.8%)` | A clip started from motion. Compare the change with the wobble to tune `MOTION_NOISE_FACTOR` |
+| `[vm] heap after upload: free ..., lowest during it ..., job stack spare ...` | After every network job: how close it came to running out (below about 10,000 is too close) |
+| `Training: the VM counts more: bar 4 -> 5 of 25` / `the VM counts 3 of 25, the bar shows 4: keeping the bar` | The VM's `/done` answer differed from the bar (another camera, a clip the VM didn't take). The bar only moves forward within a round |
+| `Training: /done for ... failed (...), trying again in 20 s` / `giving up; the bar stays` | The VM didn't confirm a clip (3 tries). The clip is on S3; the VM counts it when it restarts |
+| `Training: couldn't fetch the next upload link (...)` | The next throw asks for its link itself (2 seconds slower); fetching is tried again after 10 s |
 | `Training: over for 30 minutes, restarting to play` | Training time ran out but the VM still said a model was training: the ESP gave up waiting |
 
 #### First time on the board, in this order
@@ -223,7 +243,7 @@ The ESP and the V2 are both needed, plus WiFi with internet for steps 3-6. Each 
    4. Optional power-cut check: start `write_test` again and pull the ESP's power while it prints `write` progress. Flash the bridge and start it: the log should say `A model write into the V2 was cut off: putting the previous model back`, then `Previous model back: ok, it runs`.
    The kept copy stays on the ESP when the bridge is flashed afterwards (same partitions), so the bridge can put it back if its first install fails.
 4. The bridge, with training off in the portal: the log shows `[vm] mode: play (from the VM, ...)`. Throw a bag: the win plays as before. This proves the TLS to the VM, the device key and play mode.
-5. Turn training on in the portal, restart the ESP: the training start above. Throw once: `clip N of M is up`, and the portal shows the clip. Note the heap lines.
+5. Turn training on in the portal and wait up to 30 seconds: `[vm] training was turned on in the portal: restarting into training mode`, then the training start above. Throw once: `clip N of M is up`, and the portal shows the clip. Note the heap lines.
 6. Fill the bar (or lower `round_improve` in the portal). Coins, then the violet wave. About 15 minutes later: the fanfare (or dun dun dun). If it was better, `downloading model ...`, `downloaded and checked`, the violet fill, then `flashing ... ok`, and `telling the VM about model ...: done`. The portal shows the install.
 7. Turn training off in the portal. The next throw gets `the VM says training is off`, and the ESP restarts into play (or it does so by itself when the time runs out).
 

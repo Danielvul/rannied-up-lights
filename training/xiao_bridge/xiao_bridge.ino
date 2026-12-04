@@ -53,8 +53,10 @@ struct SongStep;  // sound.ino: Arduino writes function prototypes above the str
 #define HIT_SCORE 70        // the V2 only reports dots at least this sure, out of 100
 #define HIT_FRAMES 1        // frames in a row with a dot before it counts as a hit
 #define HIT_COOLDOWN_MS 3000  // one hit per bag: ignore dots for this long after a hit
-#define V2_RX_PLAY 98304      // V2 serial receive buffer in play mode: ~1.2 s of camera data, rides out WiFi spikes
-#define V2_RX_TRAINING 16384  // in training mode: the clip buffer and a TLS session need the room (vm_client README)
+#define V2_RX_PLAY 49152      // V2 serial receive buffer in play mode: ~0.55 s of a laptop's photo stream (game results
+                              // alone are ~3 KB/s), and leaves room for the 30 s mode check's TLS session
+#define V2_RX_TRAINING 8192   // in training mode: the clip buffer and a TLS session need the room (vm_client README).
+                              // loop() drains it all the time, and lost bytes only cost a photo
 
 Adafruit_NeoPixel ring(RING_LEDS, RING_PIN, NEO_GRB + NEO_KHZ800);
 WiFiServer server(TCP_PORT);
@@ -526,6 +528,7 @@ void loop() {
   watchV2(n);
   startGame(client && client.connected());
   updateStrip();
+  if (!trainingMode) playModeCheck(client && client.connected());  // training.ino: training turned on in the portal?
   vmLoop();           // closes an idle TLS session
   setupPortalLoop();  // the WiFi setup page, on BoardCam only
 
