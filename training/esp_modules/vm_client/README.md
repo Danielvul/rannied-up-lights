@@ -62,7 +62,7 @@ URL, or for a `/status` with a registry pull token (~1-1.5 KB).
 - the flasher checks the stored copy again (SHA, TFL3, `ethos-u`) before writing.
 
 The partition is the raw `spiffs` partition. Nothing mounts a file system on it. The first half is the
-download, the second half is `v2_flasher`'s rollback copy. The data arrives in 4 KB pieces, with mbedTLS
+download, the second half is `v2_flasher`'s previous good model (a copy of the last file that installed and ran). The data arrives in 4 KB pieces, with mbedTLS
 SHA-256 (hardware-accelerated) and a TFL3 + `ethos-u` check computed as it streams. The download fails on any
 size or hash mismatch.
 
@@ -78,8 +78,8 @@ From `arduino-cli compile` (ESP32 core 3.3.12, XIAO_ESP32C3, default partitions)
 |---|---|---|
 | `xiao_bridge` today | 1,065,267 B (81%) | 52,792 B |
 | `xiao_bridge` + vm_client + v2_flasher (scratch copy, all calls linked) | 1,215,267 B (92%) | 55,344 B |
-| **`xiao_bridge` integrated (2026-11-30: + vm_client, v2_flasher, wifi_setup, review fixes)** | **1,273,975 B (97%)** | **56,152 B** |
-| same, `PartitionScheme=no_ota` | 1,274,015 B (60% of 2 MB) | 56,152 B |
+| **`xiao_bridge` integrated (2026-11-30: + vm_client, v2_flasher, wifi_setup, review fixes)** | **1,274,539 B (97%)** | **56,152 B** |
+| same, `PartitionScheme=no_ota` | 1,274,571 B (60% of 2 MB) | 56,152 B |
 | `vm_client_test` (offline) | 603,026 B | 27,336 B |
 | `vm_client_test` with `VM_TEST_NETWORK 1` | 1,067,763 B | 43,004 B |
 
@@ -106,7 +106,24 @@ The bridge has ~50 KB free after startup, and 96 KB of that went to the V2 seria
 - **Training mode needs a smaller receive buffer.** At 16 KB it frees 80 KB, giving ~130 KB free:
   48 (clip) + 8 (job) + 48 (TLS) ≈ 104 KB, about 25 KB spare. 16 KB holds 0.18 s of photo stream. The loop drains
   it constantly, and nothing is captured during an upload anyway. Try 24 KB if photos tear.
-- Play mode never opens TLS after startup, unless a model install is added to play mode later.
+- Measured on the board (2026-12-04): a TLS session peaks at ~72 KB with all 6 public roots, ~62 KB with
+  `VM_TRUST_SLIM` (X2 + YE), ~54 KB to the VM, and holds ~47 KB while connected. This core's mbedTLS is built
+  with fixed 16 KB in + 16 KB out record buffers (`CONFIG_MBEDTLS_SSL_MAX_CONTENT_LEN 16384`, no dynamic or
+  variable-length buffers), and NetworkClientSecure has no max-fragment-length setting, so nothing in the sketch
+  can shrink that; only a rebuilt core could.
+- So training mode now uses an 8 KB receive buffer (`V2_RX_TRAINING`), and play mode 48 KB, which leaves room for
+  its 30 s `/mode` check.
+- Each job's task is deleted by `vmJobPoll()` (it used to delete itself, and then its 8 KB stack stayed taken
+  until the idle task ran, which it hardly does while loop() streams photos). The download's link and pull token
+  are freed after it, and the I2C driver after a flash (`v2fEnd()`). Every job logs `[vm] heap after <job>:
+  ... lowest during it ..., job stack spare ...`.
+- Play mode opens a TLS session only for the 30 s mode check, and closes it straight after.
+
+**Per throw (2026-12-04).** The upload link is fetched ahead with `vmJobTicket()` (POST /clips `{}`, kept in
+`vmTicket`; no size is signed into it, the VM checks the size at /done). `vmJobClip(trigger, &vmTicket)` then only
+does the PUT (or POST /clips with size first, when there's no fresh link, and once more if S3 refuses a fetched
+link). `vmJobDone(clipId, trigger)` sends POST /clips/<id>/done `{"trigger"}` and then GET /status, as its own
+job. training.ino counts the clip as soon as the PUT is through and queues the /done (up to 4, 3 tries each).
 - `startLink()` checks the biggest free block before taking the 96 KB buffer. If the `/mode` session left the
   heap split up it takes a smaller one (halving, down to 16 KB) and prints `V2 receive buffer cut to ...`.
 
@@ -202,7 +219,7 @@ How it was done (`xiao_bridge/training.ino`, `xiao_bridge.ino`):
      download an offered one, or poll.
    - each offered version is tried once per boot (download and flash). `POST /installed` is tried 3 times, 10 s
      apart. It's sent for a good flash, and for a failure that's the model's fault (bad file, the V2 didn't boot
-     or run it). Download failures and the camera's own flash faults (I2C, no rollback copy) are only logged:
+     or run it). Download failures and the camera's own flash faults (I2C, page CRC or timeout) are only logged:
      the VM rolls its current model back on any `ok: false` (`REPORT_CAMERA_FAULTS 1` reports them anyway).
    - the flash is a blocking step from `loop()` (`installModel()`): `AT+BREAK` first, the strip fills violet
      through backup / write / check, then `startGame(true)` and `lastFromV2` is set so `watchV2()` doesn't restart

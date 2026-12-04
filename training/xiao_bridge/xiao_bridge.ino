@@ -53,8 +53,10 @@ struct SongStep;  // sound.ino: Arduino writes function prototypes above the str
 #define HIT_SCORE 70        // the V2 only reports dots at least this sure, out of 100
 #define HIT_FRAMES 1        // frames in a row with a dot before it counts as a hit
 #define HIT_COOLDOWN_MS 3000  // one hit per bag: ignore dots for this long after a hit
-#define V2_RX_PLAY 98304      // V2 serial receive buffer in play mode: ~1.2 s of camera data, rides out WiFi spikes
-#define V2_RX_TRAINING 16384  // in training mode: the clip buffer and a TLS session need the room (vm_client README)
+#define V2_RX_PLAY 49152      // V2 serial receive buffer in play mode: ~0.55 s of a laptop's photo stream (game results
+                              // alone are ~3 KB/s), and leaves room for the 30 s mode check's TLS session
+#define V2_RX_TRAINING 8192   // in training mode: the clip buffer and a TLS session need the room (vm_client README).
+                              // loop() drains it all the time, and lost bytes only cost a photo
 
 Adafruit_NeoPixel ring(RING_LEDS, RING_PIN, NEO_GRB + NEO_KHZ800);
 WiFiServer server(TCP_PORT);
@@ -289,14 +291,16 @@ void startLink() {
 Stream *v2Serial() { return &V2; }  // the model flasher checks the V2 boots and runs the new model over it
 #endif
 
-// A model write that was cut off (the power went mid-flash) leaves the V2 with half a model. Put the old one back
-// before anything else talks to the V2. Without the marker in NVS this is one quick read and nothing else.
+// A model write that was cut off (the power went mid-flash) leaves the V2 with half a model. Put the previous good
+// model (kept on the ESP) back before anything else talks to the V2. Without the marker in NVS this is one quick
+// read and nothing else.
 void recoverV2Model() {
   if (!v2fPendingLen()) return;
-  Serial.println("A model write into the V2 was cut off: putting the old model back");
+  Serial.println("A model write into the V2 was cut off: putting the previous model back");
   bool confirmed = false;
   int err = v2fRecover(v2Serial(), nullptr, &confirmed);
-  Serial.printf("Old model back: %s, it %s\n", v2fErrName(err), confirmed ? "runs" : "didn't answer the test run");
+  if (err == V2F_E_NO_BACKUP) Serial.println("No previous model on the ESP: flash the V2's model over its USB");
+  else Serial.printf("Previous model back: %s, it %s\n", v2fErrName(err), confirmed ? "runs" : "didn't answer the test run");
   linkReset();
 }
 
@@ -524,6 +528,7 @@ void loop() {
   watchV2(n);
   startGame(client && client.connected());
   updateStrip();
+  if (!trainingMode) playModeCheck(client && client.connected());  // training.ino: training turned on in the portal?
   vmLoop();           // closes an idle TLS session
   setupPortalLoop();  // the WiFi setup page, on BoardCam only
 

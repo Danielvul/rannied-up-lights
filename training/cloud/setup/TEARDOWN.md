@@ -41,3 +41,7 @@ That's all. There's no data to copy off. `/etc/opencorn/secrets.env` and the TLS
 
 Cameras need no reflash and no re-registering: they trust the CA, not the VM, find it by name, and the list of
 cameras is in S3. If the new VM reuses an old IP, first run `ssh-keygen -R NEW_IP` (its SSH identity changed).
+
+Don't use `ssh-keyscan` on the VM: each scan is several SSH connections that never log in, fail2ban counts them as
+failed logins and bans your IP for an hour, on every port, so the camera (same home IP) can't reach the API either.
+After `ssh-keygen -R NAME` and `ssh-keygen -R IP`, the scripts' first normal login accepts the new identity.

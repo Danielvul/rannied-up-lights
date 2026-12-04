@@ -14,7 +14,7 @@ import urllib.request
 from typing import Literal, Optional
 
 from botocore.exceptions import BotoCoreError, ClientError
-from fastapi import FastAPI, Request
+from fastapi import Body, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
@@ -41,6 +41,13 @@ class ClipReq(BaseModel):
     trigger: Literal["motion", "model"] = "motion"
     frames: int = Field(default=0, ge=0, le=clipbin.MAX_FRAMES)
     size: Optional[int] = Field(default=None, ge=1, le=clipbin.MAX_CLIP_BYTES)  # optional, see README
+
+
+class DoneReq(BaseModel):
+    """Optional body of POST /clips/<id>/done. A camera that asked for its upload link before the throw (so the link
+    is ready) only knows what started the clip afterwards, so it sends the trigger here."""
+    model_config = ConfigDict(extra="ignore")
+    trigger: Optional[Literal["motion", "model"]] = None
 
 
 class InstalledReq(BaseModel):
@@ -350,6 +357,9 @@ def create_app(store=None, cache_ttl=5.0, clock=None, tokens=None, background=Fa
     @app.get("/api/v1/mode")
     def get_mode(request: Request):
         request.state.device = device_for(request)
+        # Asked once when a camera starts, so it must never get a stale copy: one old "play" (training was just
+        # turned on) would keep the camera playing all session. A fresh read costs ~1 s, well inside its 8 s.
+        cache.drop("config")
         cfg = config()
         mode, left = state.effective_mode(cfg, clock())
         p = progress()
@@ -385,7 +395,7 @@ def create_app(store=None, cache_ttl=5.0, clock=None, tokens=None, background=Fa
         return {"clip_id": clip_id, "upload_url": url, "expires_in_s": UPLOAD_EXPIRES_S}
 
     @app.post("/api/v1/clips/{clip_id}/done")
-    def clip_done(request: Request, clip_id: str):
+    def clip_done(request: Request, clip_id: str, body: Optional[DoneReq] = Body(None)):
         """Checks clip.bin and answers with the bar at once; the frames are written to S3 and the clip counted
         right after, in order (about 10 s on Hippius). A clip that can't be read is refused here, so the bar the
         camera is shown only moves for clips that will count."""
@@ -411,12 +421,12 @@ def create_app(store=None, cache_ttl=5.0, clock=None, tokens=None, background=Fa
         if again or busy:  # counted already (recovered after a restart, or the first try failed): the bar as it is
             return {"collected": bar(p, cfg), "round_size": size, "training": bool(p.get("training"))}
         try:
-            return first_done(device, clip_id, key, store, prefix, cfg, size, p)
+            return first_done(device, clip_id, key, store, prefix, cfg, size, p, body.trigger if body else None)
         finally:
             with lock:
                 inflight.pop(key).set()
 
-    def first_done(device, clip_id, key, store, prefix, cfg, size, p):
+    def first_done(device, clip_id, key, store, prefix, cfg, size, p, trigger=None):
 
         def reject(code, why):
             seen(device, "done", last_error=why)
@@ -443,7 +453,7 @@ def create_app(store=None, cache_ttl=5.0, clock=None, tokens=None, background=Fa
             closed = c >= size
             shown["v"] = (r + 1, 0) if closed else (r, c)
         info = pending.pop(key, {})
-        trigger, at = info.get("trigger", "motion"), clock()
+        trigger, at = trigger or info.get("trigger", "motion"), clock()
         jobs.add("clip", lambda: save_clip(device, clip_id, trigger, frames, at))
         seen(device, "done", last_clip=clip_id, last_error=None)
         # the clip that fills the round gets a full bar; the next answer starts the new round's bar at 0

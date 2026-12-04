@@ -19,6 +19,7 @@
 #include <ArduinoJson.h>
 #include <NetworkClientSecure.h>
 #include <WiFi.h>
+#include <esp_heap_caps.h>
 #include <esp_partition.h>
 #include <mbedtls/sha256.h>
 
@@ -55,7 +56,7 @@
 #define VM_CLIP_MIN_ROOM 4608     // a photo is only started with this much room left (bigger ones are dropped)
 
 // Model download: the raw "spiffs" data partition, used without a file system (don't mount SPIFFS/LittleFS).
-// First half = the download, second half = v2_flasher's rollback copy. Each half is 704 KB with the default
+// First half = the download, second half = v2_flasher's previous good model. Each half is 704 KB with the default
 // partition table, 448 KB with huge_app, 64 KB with min_spiffs; a FOMO model is ~47 KB.
 #define VM_MODEL_PART_LABEL "spiffs"
 
@@ -126,7 +127,7 @@ struct VmModelFile {  // what vmDownloadModel() left in the partition
 };
 
 // Background jobs: run the slow network work while loop() keeps the LEDs and the camera link going.
-enum VmJob : uint8_t { VM_JOB_NONE, VM_JOB_CLIP, VM_JOB_STATUS, VM_JOB_DOWNLOAD, VM_JOB_INSTALLED };
+enum VmJob : uint8_t { VM_JOB_NONE, VM_JOB_CLIP, VM_JOB_STATUS, VM_JOB_DOWNLOAD, VM_JOB_INSTALLED, VM_JOB_MODE, VM_JOB_DONE, VM_JOB_TICKET };
 enum VmJobState : uint8_t { VM_JOB_IDLE, VM_JOB_RUNNING, VM_JOB_OK, VM_JOB_FAILED };
 
 // Clip buffer states (vm_clip.ino)
@@ -174,9 +175,10 @@ struct VmDl {
 bool vmBegin(const char *deviceKey, const char *host);   // key: 64 hex chars. host: VM_HOST
 bool vmCaIsPlaceholder();                                // true until vm_ca.h has the real OpenCorn CA
 bool vmAskMode(VmModeInfo *out);                         // GET /mode, 8 s; any failure = false (play). out may be null
-int vmStartClip(const char *trigger, uint16_t frames, VmClipTicket *t);  // POST /clips
+int vmStartClip(const char *trigger, uint16_t frames, VmClipTicket *t);  // POST /clips for a frozen clip
+int vmNewTicket(VmClipTicket *t);                        // POST /clips {}: a link fetched ahead (no size signed)
 int vmUploadClip(const VmClipTicket *t);                 // PUT clip.bin from the clip buffer
-int vmClipDone(const char *clipId, VmDone *out);         // POST /clips/<id>/done
+int vmClipDone(const char *clipId, const char *trigger, VmDone *out);  // POST /clips/<id>/done {"trigger"}
 int vmStatus(VmStatus *s);                               // GET /status; then vmStatusFree()
 int vmInstalled(const char *version, bool ok, const char *error);  // POST /installed
 int vmDownloadModel(const VmInstall *in, VmModelFile *out);        // registry -> partition slot, SHA checked
@@ -191,15 +193,24 @@ extern int vmLastHttp;                                   // the last HTTP status
 extern VmModelFile vmModel;                              // the last good download
 extern VmDone vmLastDone;
 extern VmStatus vmLastStatus;
+extern VmModeInfo vmLastMode;
+extern VmClipTicket vmTicket;                            // the prefetched link (vmJobTicket); uploadUrl null = none
+extern uint32_t vmTicketAt;                              // millis() when it came (links last 600 s)
+extern char vmLastClipId[32];                            // the clip the last clip job put on S3                            // the last GET /mode answer from vmJobMode()
 extern uint32_t vmStatusCount;                           // goes up by one each time vmStatus() succeeds
 
 // Background jobs (one at a time; each runs in its own short-lived task with an 8 KB stack)
 // vmJobClip marks the frozen clip as sending; the caller calls clipRelease() once vmJobPoll() says it's over.
-bool vmJobClip(const char *trigger);    // the frozen clip: POST /clips, PUT, done, then /status
+bool vmJobClip(const char *trigger, VmClipTicket *link);  // the frozen clip's PUT (to link, or POST /clips first)
+bool vmJobDone(const char *clipId, const char *trigger);  // POST /clips/<id>/done, then GET /status
+bool vmJobTicket();                     // POST /clips {} -> vmTicket: the next throw's link
 bool vmJobStatus();                     // GET /status -> vmLastStatus
 bool vmJobDownload();                   // vmLastStatus.install -> vmModel
 bool vmJobInstalled(const char *version, bool ok, const char *error);
-VmJobState vmJobPoll(int *err);         // RUNNING, or OK/FAILED once, then IDLE
+bool vmJobMode();                       // GET /mode -> vmLastMode, then closes the session (play mode's check)
+VmJobState vmJobPoll(int *err);         // RUNNING, or OK/FAILED once, then IDLE (and the job's task is freed)
+uint32_t vmJobLowestFree();             // after vmJobPoll: the lowest free heap while that job ran
+uint32_t vmJobStackSpare();             // after vmJobPoll: the job's stack it never used
 bool vmBusy();
 
 // ---- clip buffer (vm_clip.ino) ----
