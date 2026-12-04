@@ -126,7 +126,7 @@ The VM, flasher and WiFi-setup code in `xiao_bridge/` (`vm_client.ino`, `vm_clip
    ```bash
    arduino-cli compile -b esp32:esp32:XIAO_ESP32C3 --warnings all xiao_bridge
    ```
-   The last lines should say `Sketch uses 1273xxx bytes (97%)`. The only warnings are old ones in `sound.ino` and `xiao_bridge.ino` (`volatile`, `%u`).
+   The last lines should say `Sketch uses 1274xxx bytes (97%)`. The only warnings are old ones in `sound.ino` and `xiao_bridge.ino` (`volatile`, `%u`).
 3. Unplug the power bank and plug the ESP's USB-C into the Mac.
 4. Flash it, using the port from `ls /dev/cu.usbmodem*`:
    ```bash
@@ -156,7 +156,7 @@ Turn training on in the portal (`cloud/setup/portal.sh`), then restart the ESP (
 - Rising two notes (a question) and a glimmer along the whole strip: a clip is being captured and sent to Hippius S3. White means motion only; gold means the board's model saw a bag in it. A throw that makes no sound wasn't caught.
 - Falling notes back home (the answer) and a short flash: the VM has the clip. A full bar plays coins; the VM then trains a model (a violet wave behind the bar) while the next round collects.
 - Green sparkle and fanfare: the new model is better. Red glow and dun dun dun: it's worse.
-- A better model then downloads in the background, and the strip fills violet for about a minute while it's written into the V2. Falling notes: it's in. Dun dun dun: it didn't go in, or didn't load and the old one was put back. The ESP tells the VM (`POST /installed`) when it worked, and when the model itself was at fault (the VM then drops it). A failure on the camera's side (I2C, no rollback copy) is only logged, unless `REPORT_CAMERA_FAULTS` is 1.
+- A better model then downloads in the background, and the strip fills violet for about a minute while it's written into the V2. Falling notes: it's in. Dun dun dun: it didn't go in, or didn't load. Then the ESP writes back the previous good model it keeps (a copy of the last model that installed and ran); before the first good install there is none, and the V2 may be left without a working model until you flash one over its USB (see "Train a model and flash it to the V2"). The V2's flash is never read: that doesn't work over I2C on this board. The ESP tells the VM (`POST /installed`) when it worked, and when the model itself was at fault (the VM then drops it). A failure on the camera's side (I2C, page CRC or timeout) is only logged, unless `REPORT_CAMERA_FAULTS` is 1.
 - The ring stays white (it lights the photos), or red when the V2 isn't answering, and then training pauses. If the V2 stays silent for 15 seconds the ESP restarts it.
 
 Settings at the top of `training.ino`: `INSTALL_MODELS` (1 = flash better models into the V2, 0 = just show the result), `STATUS_EVERY_MS`, `MOTION_PERMILLE`, `CLIP_AFTER_MS`. In `vm_client.h`: `VM_SEND_CLIP_SIZE` (set 0 if every upload fails with HTTP 403).
@@ -203,9 +203,11 @@ In play mode the start says `[vm] mode: play (from the VM, ...)` (or `(failed, s
 | `Training: upload failed (-3, ...)` | Timed out (the VM gets 15 s a call, S3 30 s): slow internet or Hippius. The clip is dropped, the bar doesn't move |
 | `[vm] /done for ... got no answer, asking once more` | Normal now and then: the VM counts that clip once |
 | `V2 receive buffer cut to ... bytes` | Memory was split up after `/mode`; the camera still works, with less slack for WiFi hiccups |
-| `[v2f] no rollback copy (...): not flashing` | The flasher can't read the V2's flash: nothing was written. Run `readback_test` (below) |
-| `Training: flashing ... took 55 s: ok (...)` | The new model is in and running |
-| `A model write into the V2 was cut off: putting the old model back` | The power went during a flash. The ESP writes the copy of the old model back before anything else; `Old model back: ok, it runs` means done. If it says `I2C error`, it tries again at the next start; no new model is flashed until it has worked |
+| `[v2f] ACK 5 ms after the reset, ISP on, control word reads back 0288208f` | Normal start of a model write: the V2 is reset and caught in its ISP window |
+| `[v2f] no ACK from 0x28 ...` or `expected 0288208f: the ISP engine didn't take it` | Nothing was written; the V2 boots its old model. Check D3/D4/D5 and send the log |
+| `[v2f] CRC error at ...` or `page program timeout` | The write failed partway. The previous good model goes back if there is one; otherwise flash the V2 over its USB |
+| `Training: flashing ... took 25 s: ok (...)` | The new model is in and running, and kept on the ESP as the previous good model |
+| `A model write into the V2 was cut off: putting the previous model back` | The power went during a flash. The ESP writes its previous good model back before anything else; `Previous model back: ok, it runs` means done. If it says `I2C error`, it tries again at the next start. `No previous model on the ESP` means flash the V2 over its USB |
 | `Training: over for 30 minutes, restarting to play` | Training time ran out but the VM still said a model was training: the ESP gave up waiting |
 
 #### First time on the board, in this order
@@ -213,9 +215,13 @@ In play mode the start says `[vm] mode: play (from the VM, ...)` (or `(failed, s
 The ESP and the V2 are both needed, plus WiFi with internet for steps 3-6. Each sketch is flashed the same way as the bridge (`arduino-cli compile --upload -b esp32:esp32:XIAO_ESP32C3 -p /dev/cu.usbmodem1101 <folder>`), then watched with `tools/esp_log.py`.
 
 1. `esp_modules/vm_client/vm_client_test` (offline, nothing leaves the board). Ends with `PASSED: 0 failure(s)`.
-2. `esp_modules/v2_flasher/readback_test` (only reads). Shows `ACK`, a hex dump starting `20 00 00 00 54 46 4c 33` (`TFL3`), `same bytes: yes`. If it doesn't, set `INSTALL_MODELS 0` in `training.ino` before step 5: the bridge would refuse to flash anyway, but it saves a download.
-3. Optional, rewrites the same bytes: `esp_modules/v2_flasher/write_test` with `#define I_UNDERSTAND_THIS_WRITES` uncommented. Expect `Result: ok`, `read-back verified 1`, `INVOKE code 0`. Comment the define out again afterwards.
-   Optional power-cut check, with the same harmless rewrite: start `write_test` again and pull the ESP's power while it prints `write` progress. Flash the bridge, start it: the log should say `A model write into the V2 was cut off: putting the old model back`, then `Old model back: ok, it runs`.
+2. `esp_modules/v2_flasher/readback_test` was run on 2026-12-04: 0x28 ACKs, but the V2's flash reads all 00 over I2C. So the flasher never reads it; nothing more to do with this sketch.
+3. `esp_modules/v2_flasher/write_test`: writes a real model, the same way the bridge will: it resets the V2 and writes in the moment straight after (the only time its flash engine takes pages; while the V2 runs its model it doesn't). If the V2 then has no working model, flash one over its USB (see "Train a model and flash it to the V2").
+   1. Make its model file (git ignores it): `python3 tools/model_to_header.py <path to model_vela.tflite>`. It prints the size and SHA-256 and writes `esp_modules/v2_flasher/write_test/model_data.h`.
+   2. Uncomment `#define I_UNDERSTAND_THIS_WRITES` in `write_test.ino`, flash it, watch the log. Expect `2. File checks ...: ok`, `3. I2C 0x28: ACK`, `4. V2 answers AT+ID?: yes`, `[v2f] ACK 5 ms after the reset, ISP on, control word reads back 0288208f`, `[v2f] wrote 184 pages at 0x400000 in ~2500 ms: ok`, `Result after ... ms: ok` and `test run code 0 (ok 1) ... kept on the ESP 1`. The full expected log is in `esp_modules/v2_flasher/README.md`.
+   3. Run it once more (reset the ESP): step 5 should now say `Previous good model stored on this ESP: yes`. Comment the define out again afterwards.
+   4. Optional power-cut check: start `write_test` again and pull the ESP's power while it prints `write` progress. Flash the bridge and start it: the log should say `A model write into the V2 was cut off: putting the previous model back`, then `Previous model back: ok, it runs`.
+   The kept copy stays on the ESP when the bridge is flashed afterwards (same partitions), so the bridge can put it back if its first install fails.
 4. The bridge, with training off in the portal: the log shows `[vm] mode: play (from the VM, ...)`. Throw a bag: the win plays as before. This proves the TLS to the VM, the device key and play mode.
 5. Turn training on in the portal, restart the ESP: the training start above. Throw once: `clip N of M is up`, and the portal shows the clip. Note the heap lines.
 6. Fill the bar (or lower `round_improve` in the portal). Coins, then the violet wave. About 15 minutes later: the fanfare (or dun dun dun). If it was better, `downloading model ...`, `downloaded and checked`, the violet fill, then `flashing ... ok`, and `telling the VM about model ...: done`. The portal shows the install.

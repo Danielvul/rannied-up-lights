@@ -5,7 +5,7 @@
 #
 # What it does on the VM:
 #   - automatic security updates (unattended-upgrades), with a reboot at 15:00 UTC (04:00 NZDT) when one needs it,
-#     and needrestart restarting services after library updates
+#     and needrestart restarting services after library updates (never netbird or hippius-*: they carry the public IP)
 #   - SSH: key only, user ubuntu only, no root, no passwords, few tries, only local port forwarding (the portal)
 #   - fail2ban: bans an address for an hour (doubling, up to a week) after 5 failed SSH logins in 10 minutes
 #   - ufw: deny in, allow out; 443 open; 22 open but rate-limited
@@ -55,7 +55,15 @@ Unattended-Upgrade::Remove-Unused-Dependencies "true";
 Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
 X
 mkdir -p /etc/needrestart/conf.d
-echo "\$nrconf{restart} = 'a';" > /etc/needrestart/conf.d/opencorn.conf
+# Restart services after library updates, except the ones that carry the VM's network: on Hippius the public IP
+# comes in through netbird's WireGuard tunnel (wt0) and hippius-* services, and restarting netbird on a running VM
+# cut the public IP off until a reboot (seen 2026-12-04). Those pick up new libraries at the next reboot instead.
+cat > /etc/needrestart/conf.d/opencorn.conf <<'NR'
+$nrconf{restart} = 'a';
+$nrconf{override_rc}{qr(^netbird)} = 0;
+$nrconf{override_rc}{qr(^hippius-)} = 0;
+$nrconf{override_rc}{qr(^systemd-networkd)} = 0;
+NR
 systemctl enable --now unattended-upgrades >/dev/null 2>&1 || true
 note "automatic security updates on; reboots at 15:00 UTC if needed"
 

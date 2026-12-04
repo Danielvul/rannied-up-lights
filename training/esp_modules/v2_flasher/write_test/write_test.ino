@@ -1,25 +1,33 @@
-// WRITE test of the V2 flasher. It WRITES the V2's flash at 0x400000.
+// WRITE test of the V2 flasher. It WRITES the V2's flash at 0x400000, with no reads of the V2's flash at all.
 //
-// It refuses to do anything unless I_UNDERSTAND_THIS_WRITES is defined below. Run readback_test first and only
-// go on if it showed "TFL3" and "same bytes: yes".
+// It refuses to do anything unless I_UNDERSTAND_THIS_WRITES is defined below.
 //
-// What it writes, by default: the same bytes that are already there. It reads WRITE_TEST_BYTES from 0x400000
-// (enough for the ~47 KB model and the rest of its last sector), checks they're a Vela model, and writes them
-// back with the full v2fFlashModel() path: rollback copy, write, reset, read-back, AT+INVOKE. So the V2 ends up
-// exactly as it started, and every step is exercised.
+// What it writes: the model in model_data.h, made on the Mac with
+//     python3 tools/model_to_header.py <model_vela.tflite>
+// (git ignores model_data.h). It goes through exactly the path the bridge uses, v2fFlashModel():
+// checks of the file (TFL3, size, "ethos-u", SHA-256), a reset of the V2 with ISP mode on as soon as 0x28 ACKs
+// (the engine only programs pages right after a reset), the page writes with the ISP engine's page-done counter
+// and CRC checks, ISP off, another reset, AT+ID?, then AT+INVOKE whose run must answer code 0.
+// If it worked, a copy is kept on the ESP (second half of "spiffs") as the previous good model, which the bridge
+// will use to undo a later install that fails. If it fails with no previous model stored, the V2 may be left
+// without a working model: flash one over its own USB (v2_firmware/flash.py --model).
 //
-// Needs: the V2 app running (XIP on), XIAO stacked (I2C D4/D5, reset D3, UART D7 <- V2 TX, D6 -> V2 RX).
-// The bridge sketch must not be running: this sketch replaces it. Serial Monitor at 115200.
+// Needs: the XIAO stacked on the V2 (I2C D4/D5, reset D3, UART D7 <- V2 TX, D6 -> V2 RX). The bridge sketch must
+// not be running: this sketch replaces it. Serial Monitor at 115200.
 //
 // The flasher tab is a symlink to ../v2_flasher.ino.
 
 // #define I_UNDERSTAND_THIS_WRITES
 
 #include "v2_flasher.h"
+#if __has_include("model_data.h")
+#include "model_data.h"
+#define HAVE_MODEL 1
+#else
+#define HAVE_MODEL 0
+#endif
 
-#define WRITE_TEST_BYTES 49152  // 12 sectors: covers a 47 KB model
-
-#ifdef I_UNDERSTAND_THIS_WRITES
+#if defined(I_UNDERSTAND_THIS_WRITES) && HAVE_MODEL
 HardwareSerial V2(1);
 
 static void progress(const char *phase, uint32_t done, uint32_t total) {
@@ -29,57 +37,57 @@ static void progress(const char *phase, uint32_t done, uint32_t total) {
   if (phase != last || pct / 10 != lastPct / 10) Serial.printf("  %s %u%%\n", phase, (unsigned)pct);
   last = phase, lastPct = pct;
 }
+
+static void printSha(const uint8_t *sha) {
+  for (int i = 0; i < 32; i++) Serial.printf("%02x", sha[i]);
+}
 #endif
 
 void setup() {
   Serial.begin(115200);
   delay(2000);
-  Serial.println("\nV2 flasher WRITE test");
-#ifndef I_UNDERSTAND_THIS_WRITES
+  Serial.println("\nV2 flasher WRITE test (no reads)");
+#if !HAVE_MODEL
+  Serial.println("No model_data.h: make it with tools/model_to_header.py. Nothing was touched.");
+#elif !defined(I_UNDERSTAND_THIS_WRITES)
   Serial.println("Refusing: this test writes the V2's flash. Define I_UNDERSTAND_THIS_WRITES to run it.");
   Serial.println("Nothing was touched (I2C, UART and reset were not even started).");
 #else
-  V2.begin(921600, SERIAL_8N1, D7, D6);
-  if (!v2fBegin() || !v2fProbe()) {
-    Serial.println("No ACK from 0x28 on D4/D5. Stopping.");
-    return;
-  }
-  Serial.println("Waiting for the V2 app to answer (XIP must be on for reads)...");
-  if (!v2fWaitBoot(V2, 5000)) {
-    Serial.println("No answer to AT+ID?; resetting the V2 once");
-    v2fResetV2();
-    if (!v2fWaitBoot(V2, 10000)) {
-      Serial.println("The V2 doesn't answer. Stopping, nothing written.");
-      return;
-    }
-  }
-  uint8_t *copy = (uint8_t *)malloc(WRITE_TEST_BYTES);
-  if (!copy) {
-    Serial.println("No RAM for the copy. Stopping.");
-    return;
-  }
-  Serial.printf("Reading %u bytes from 0x400000...\n", (unsigned)WRITE_TEST_BYTES);
-  uint32_t t0 = millis();
-  int err = v2fReadFlash(V2F_MODEL_START, copy, WRITE_TEST_BYTES, V2F_READ_MODE);
-  Serial.printf("  %s in %u ms\n", v2fErrName(err), (unsigned)(millis() - t0));
+  Serial.printf("1. Model %s, %u bytes, SHA-256 ", MODEL_NAME, (unsigned)MODEL_SIZE);
+  printSha(MODEL_SHA256);
+  Serial.println();
+  V2fRam ram = {MODEL_DATA, MODEL_SIZE};
+  int err = v2fCheckModel(v2fReadRam, &ram, MODEL_SIZE, MODEL_SHA256, nullptr);
+  Serial.printf("2. File checks (TFL3, ethos-u, size, SHA-256): %s\n", v2fErrName(err));
   if (err) return;
-  V2fRam ram = {copy, WRITE_TEST_BYTES};
-  uint8_t sha[32];
-  err = v2fCheckModel(v2fReadRam, &ram, WRITE_TEST_BYTES, nullptr, sha);
-  if (err) {
-    Serial.printf("What's there doesn't pass the model checks (%s). Stopping, nothing written.\n", v2fErrName(err));
+  V2.begin(921600, SERIAL_8N1, D7, D6);
+  bool ack = v2fBegin() && v2fProbe();
+  Serial.printf("3. I2C 0x28: %s\n", ack ? "ACK" : "no ACK");
+  if (!ack) return;
+  bool up = v2fWaitBoot(V2, 5000);
+  if (!up) {
+    Serial.println("   No answer to AT+ID?; resetting the V2 once");
+    v2fResetV2();
+    up = v2fWaitBoot(V2, 10000);
+  }
+  Serial.printf("4. V2 answers AT+ID?: %s\n", up ? "yes" : "no");
+  if (!up) {
+    Serial.println("   Stopping, nothing written.");
     return;
   }
-  Serial.print("It's a Vela model. SHA-256 of these bytes: ");
-  for (int i = 0; i < 32; i++) Serial.printf("%02x", sha[i]);
-  Serial.println("\nWriting the same bytes back...");
+  V2fPart good;
+  uint32_t goodLen = 0;
+  bool hasGood = v2fGoodModel(&good, &goodLen);
+  Serial.printf("5. Previous good model stored on this ESP: %s", hasGood ? "yes, " : "none");
+  if (hasGood) Serial.printf("%u bytes", (unsigned)goodLen);
+  Serial.println(hasGood ? " (put back if this fails)" : " (if this fails, the V2 needs a USB flash)");
+  Serial.println("6. Writing (reset, ACK, ISP on, pages, ISP off, reset, AT+ID?, AT+INVOKE)...");
   V2fResult res;
-  t0 = millis();
-  err = v2fFlashModel(v2fReadRam, &ram, WRITE_TEST_BYTES, sha, &V2, progress, &res);
+  uint32_t t0 = millis();
+  err = v2fFlashModel(v2fReadRam, &ram, MODEL_SIZE, MODEL_SHA256, &V2, progress, &res);
   Serial.printf("Result after %u ms: %s\n", (unsigned)(millis() - t0), v2fErrName(err));
-  Serial.printf("  backed up %d, read-back verified %d, INVOKE code %d (ok %d), rolled back %d (old model ok %d)\n",
-                res.backedUp, res.verified, res.invokeCode, res.confirmed, res.rolledBack, res.rollbackConfirmed);
-  free(copy);
+  Serial.printf("  test run code %d (ok %d), had a previous model %d, put back %d (it runs %d), kept on the ESP %d\n",
+                res.invokeCode, res.confirmed, res.hadPrevious, res.rolledBack, res.rollbackConfirmed, res.kept);
 #endif
 }
 

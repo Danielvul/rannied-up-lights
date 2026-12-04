@@ -16,3 +16,4 @@ calibration_image_sample_data*.npy
 saygm-blog-draft.md
 xiao_bridge/device_secrets.h
 esp_modules/*/*/test_secrets.h
+esp_modules/v2_flasher/write_test/model_data.h

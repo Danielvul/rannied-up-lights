@@ -62,7 +62,7 @@ URL, or for a `/status` with a registry pull token (~1-1.5 KB).
 - the flasher checks the stored copy again (SHA, TFL3, `ethos-u`) before writing.
 
 The partition is the raw `spiffs` partition. Nothing mounts a file system on it. The first half is the
-download, the second half is `v2_flasher`'s rollback copy. The data arrives in 4 KB pieces, with mbedTLS
+download, the second half is `v2_flasher`'s previous good model (a copy of the last file that installed and ran). The data arrives in 4 KB pieces, with mbedTLS
 SHA-256 (hardware-accelerated) and a TFL3 + `ethos-u` check computed as it streams. The download fails on any
 size or hash mismatch.
 
@@ -78,8 +78,8 @@ From `arduino-cli compile` (ESP32 core 3.3.12, XIAO_ESP32C3, default partitions)
 |---|---|---|
 | `xiao_bridge` today | 1,065,267 B (81%) | 52,792 B |
 | `xiao_bridge` + vm_client + v2_flasher (scratch copy, all calls linked) | 1,215,267 B (92%) | 55,344 B |
-| **`xiao_bridge` integrated (2026-11-30: + vm_client, v2_flasher, wifi_setup, review fixes)** | **1,273,975 B (97%)** | **56,152 B** |
-| same, `PartitionScheme=no_ota` | 1,274,015 B (60% of 2 MB) | 56,152 B |
+| **`xiao_bridge` integrated (2026-11-30: + vm_client, v2_flasher, wifi_setup, review fixes)** | **1,274,539 B (97%)** | **56,152 B** |
+| same, `PartitionScheme=no_ota` | 1,274,571 B (60% of 2 MB) | 56,152 B |
 | `vm_client_test` (offline) | 603,026 B | 27,336 B |
 | `vm_client_test` with `VM_TEST_NETWORK 1` | 1,067,763 B | 43,004 B |
 
@@ -202,7 +202,7 @@ How it was done (`xiao_bridge/training.ino`, `xiao_bridge.ino`):
      download an offered one, or poll.
    - each offered version is tried once per boot (download and flash). `POST /installed` is tried 3 times, 10 s
      apart. It's sent for a good flash, and for a failure that's the model's fault (bad file, the V2 didn't boot
-     or run it). Download failures and the camera's own flash faults (I2C, no rollback copy) are only logged:
+     or run it). Download failures and the camera's own flash faults (I2C, page CRC or timeout) are only logged:
      the VM rolls its current model back on any `ok: false` (`REPORT_CAMERA_FAULTS 1` reports them anyway).
    - the flash is a blocking step from `loop()` (`installModel()`): `AT+BREAK` first, the strip fills violet
      through backup / write / check, then `startGame(true)` and `lastFromV2` is set so `watchV2()` doesn't restart

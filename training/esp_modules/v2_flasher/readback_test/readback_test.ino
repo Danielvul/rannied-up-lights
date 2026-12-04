@@ -1,4 +1,7 @@
 // READ-ONLY test of the V2's I2C back door: reads the model area at 0x400000 and prints it. Writes nothing.
+// A diagnostic only. On this board (2026-12-04) 0x28 ACKs and every read mode is stable, but every byte through the
+// XIP window reads 00, even right after the V2 ran its model. The flasher doesn't depend on it: it never reads the
+// V2's flash.
 //
 // Built with V2F_READ_ONLY 1, so the flasher's write code isn't even in the binary, and the register helper
 // refuses anything but the address registers and the "read" command.

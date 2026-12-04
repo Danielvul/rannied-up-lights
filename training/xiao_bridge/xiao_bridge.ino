@@ -289,14 +289,16 @@ void startLink() {
 Stream *v2Serial() { return &V2; }  // the model flasher checks the V2 boots and runs the new model over it
 #endif
 
-// A model write that was cut off (the power went mid-flash) leaves the V2 with half a model. Put the old one back
-// before anything else talks to the V2. Without the marker in NVS this is one quick read and nothing else.
+// A model write that was cut off (the power went mid-flash) leaves the V2 with half a model. Put the previous good
+// model (kept on the ESP) back before anything else talks to the V2. Without the marker in NVS this is one quick
+// read and nothing else.
 void recoverV2Model() {
   if (!v2fPendingLen()) return;
-  Serial.println("A model write into the V2 was cut off: putting the old model back");
+  Serial.println("A model write into the V2 was cut off: putting the previous model back");
   bool confirmed = false;
   int err = v2fRecover(v2Serial(), nullptr, &confirmed);
-  Serial.printf("Old model back: %s, it %s\n", v2fErrName(err), confirmed ? "runs" : "didn't answer the test run");
+  if (err == V2F_E_NO_BACKUP) Serial.println("No previous model on the ESP: flash the V2's model over its USB");
+  else Serial.printf("Previous model back: %s, it %s\n", v2fErrName(err), confirmed ? "runs" : "didn't answer the test run");
   linkReset();
 }
 

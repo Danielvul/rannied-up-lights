@@ -55,7 +55,7 @@
 #define VM_CLIP_MIN_ROOM 4608     // a photo is only started with this much room left (bigger ones are dropped)
 
 // Model download: the raw "spiffs" data partition, used without a file system (don't mount SPIFFS/LittleFS).
-// First half = the download, second half = v2_flasher's rollback copy. Each half is 704 KB with the default
+// First half = the download, second half = v2_flasher's previous good model. Each half is 704 KB with the default
 // partition table, 448 KB with huge_app, 64 KB with min_spiffs; a FOMO model is ~47 KB.
 #define VM_MODEL_PART_LABEL "spiffs"
 

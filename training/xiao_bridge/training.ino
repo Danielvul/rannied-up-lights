@@ -21,8 +21,8 @@
 #define STATUS_EVERY_MS 10000   // while a model trains, ask the VM how it's going this often (CONTRACT.md)
 #define CLIP_WAIT_MS 10000      // a finished clip waits this long for another VM call to end, then it's dropped
 #define REPORT_TRIES 3          // POST /installed attempts, STATUS_EVERY_MS apart
-#define REPORT_CAMERA_FAULTS 0  // 1 = also report flashes that failed for the camera's own reasons (no rollback copy,
-                                // I2C or write errors) as failed. The VM moves its current model back on any
+#define REPORT_CAMERA_FAULTS 0  // 1 = also report flashes that failed for the camera's own reasons (I2C, page CRC or
+                                // timeout, ISP or back-door errors) as failed. The VM moves its current model back on any
                                 // failure, so 0 keeps that for the model's faults: a bad file, or the V2 can't run it
 #define ROUND_DEFAULT 5         // clips in a round until the VM says
 #define MOTION_PERMILLE 10      // a photo 1% bigger or smaller than the empty scene counts as motion
@@ -315,9 +315,10 @@ void flashProgress(const char *phase, uint32_t done, uint32_t total) {
   strip.show();
 }
 
-// Writes the downloaded model into the V2 (v2_flasher.ino): a copy of the old one first, then the write, a reset,
-// a read-back and a test run, and the old one put back if anything fails. It blocks for about a minute from loop():
-// the V2 can't run its model meanwhile anyway, and the flasher uses the V2's serial link itself.
+// Writes the downloaded model into the V2 (v2_flasher.ino): the write with its page checks, a reset and a test run.
+// If that fails, the previous good model kept on the ESP (if any) is written back the same way. The V2's flash is
+// never read (it reads all zeros over I2C on this board). It blocks for under a minute from loop(): the V2 can't
+// run its model meanwhile anyway, and the flasher uses the V2's serial link itself.
 void installModel() {
   static const char stop[] = "AT+BREAK\r\n";
   tFlashWanted = false;
@@ -330,12 +331,13 @@ void installModel() {
   V2fResult res;
   uint32_t t0 = millis();
   int err = v2fFlashModel(v2fReadPart, &src, vmModel.size, vmModel.sha256, v2Serial(), flashProgress, &res);
-  Serial.printf("Training: flashing %s took %lu s: %s (copy of the old one %d, read back %d, test run code %d, "
-                "put back %d, old one answers %d)\n", vmModel.version, (unsigned long)(millis() - t0) / 1000,
-                v2fErrName(err), res.backedUp, res.verified, res.invokeCode, res.rolledBack, res.rollbackConfirmed);
+  Serial.printf("Training: flashing %s took %lu s: %s (test run code %d, previous model stored %d, put back %d, "
+                "it runs %d, kept for next time %d)\n", vmModel.version, (unsigned long)(millis() - t0) / 1000,
+                v2fErrName(err), res.invokeCode, res.hadPrevious, res.rolledBack, res.rollbackConfirmed, res.kept);
   // The model's fault only if it went in and the V2 couldn't run it, while the V2 itself is fine: it answered the
-  // test run with a real error code, or the old model ran again after the rollback. A file failing its checks here
-  // was already checked at download, so that's this ESP's flash, not the model.
+  // test run with a real error code, or the previous model ran again after being put back. I2C, page CRC or
+  // timeout and ISP errors are the camera's. A file failing its checks here was already checked at download, so
+  // that's this ESP's flash, not the model.
   bool v2Fine = res.rollbackConfirmed || (err == V2F_E_INVOKE && res.invokeCode != 0 && res.invokeCode != -1);
   bool modelFault = (err == V2F_E_NO_BOOT || err == V2F_E_INVOKE) && v2Fine;
   if (err == V2F_OK || modelFault || REPORT_CAMERA_FAULTS) {
